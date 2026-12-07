@@ -1079,10 +1079,13 @@ function parseIdentityRecord(entry) {
       });
     case "decision_active_constraint":
     case "decision_violated_relation":
+      // the durable identity projector emits decision id positions
+      // densely from 0 (per execution and kind), so the position is a
+      // non-negative safe integer — unlike the 1-based record indexes
       return Object.freeze({
         record: kind,
         executionIndex: index("execution_index"),
-        position: index("position"),
+        position: expectNonNegativeInteger(entry, "position"),
         id: expectSafeIdString(entry, "id"),
       });
     default:
@@ -8350,6 +8353,920 @@ export function createPlanTasksViewer(io) {
   });
 }
 
+/* ------------------------------------------------------------------ */
+/* The merged S7 state: the pinned identity stream (the third           */
+/* independent consumer) plus the AcceptedOutputViewer target over      */
+/* the P-2 agent-output chunk stream.                                   */
+/* ------------------------------------------------------------------ */
+
+export const S7_AGENT_OUTPUT_CHUNK_LIMIT_DEFAULT = 65536;
+export const S7_BODY_RETAINED_BYTES_CAP = 262144;
+
+export function createReviewState(runId, pin) {
+  if (!isSafeId(runId)) {
+    throw new UiContractError("invalid_run_id");
+  }
+  if (!isPositiveSafeIndex(pin)) {
+    throw new UiContractError("invalid_shape");
+  }
+  return Object.freeze({
+    runId,
+    pin,
+    identity: Object.freeze({ records: Object.freeze([]), cursor: 0, nextAfter: null, loaded: false }),
+    error: null,
+    staleCleared: false,
+    target: null,
+  });
+}
+
+function isReviewState(state) {
+  return (
+    isRecord(state) &&
+    isSafeId(state["runId"]) &&
+    isPositiveSafeIndex(state["pin"]) &&
+    isRecord(state["identity"]) &&
+    Array.isArray(state["identity"]["records"]) &&
+    (state["target"] === null || isRecord(state["target"]))
+  );
+}
+
+/** The one merged identity page of the review stream: the same
+ * continuation rules as the first two consumers, plus the pinned
+ * fail-closed coherence pass when the page completes the stream (a
+ * typed contract failure — the section then reloads explicitly only). */
+export function applyReviewIdentityPage(state, page, requestedAfter) {
+  if (!isReviewState(state) || !isRecord(page) || page["kind"] !== "identity") {
+    throw new UiContractError("invalid_state");
+  }
+  if (page["revision"] !== state["pin"]) {
+    throw new UiContractError("stale_page");
+  }
+  if (requestedAfter !== state["identity"]["cursor"]) {
+    throw new UiContractError("stale_page");
+  }
+  const records = Object.freeze([...state["identity"]["records"], ...page["records"]]);
+  const nextAfter = page["nextAfter"];
+  const complete = nextAfter === null;
+  if (complete) {
+    verifyAcceptedOutputIdentityStream(records);
+  }
+  return Object.freeze({
+    ...state,
+    identity: Object.freeze({
+      records,
+      cursor: complete ? state["identity"]["cursor"] + page["records"].length : nextAfter,
+      nextAfter,
+      loaded: true,
+    }),
+  });
+}
+
+/**
+ * The one fail-closed coherence pass over the COMPLETE review stream
+ * (preflight r4 §5; a UiContractError names every violation: duplicate
+ * or cross-kind execution indexes, orphan or duplicated accepted
+ * outputs, orphaned decision children, position gaps/duplicates, and
+ * children attached to decision variants that cannot carry them).
+ */
+export function verifyAcceptedOutputIdentityStream(records) {
+  if (!Array.isArray(records)) {
+    throw new UiContractError("invalid_state");
+  }
+  const agentIndexByIndex = new Map();
+  const decisionIndexByIndex = new Map();
+  for (const record of records) {
+    if (!isRecord(record)) {
+      throw new UiContractError("invalid_shape");
+    }
+    const kind = record["record"];
+    if (kind === "execution_agent") {
+      if (agentIndexByIndex.has(record["index"]) || decisionIndexByIndex.has(record["index"])) {
+        throw new UiContractError("incoherent_stream");
+      }
+      agentIndexByIndex.set(record["index"], record);
+    } else if (kind === "execution_decision") {
+      if (decisionIndexByIndex.has(record["index"]) || agentIndexByIndex.has(record["index"])) {
+        throw new UiContractError("incoherent_stream");
+      }
+      decisionIndexByIndex.set(record["index"], record);
+    }
+  }
+  const outputsByPair = new Map();
+  for (const record of records) {
+    if (record["record"] !== "agent_output") {
+      continue;
+    }
+    const parent = agentIndexByIndex.get(record["executionIndex"]);
+    if (parent === undefined) {
+      throw new UiContractError("incoherent_stream");
+    }
+    const pair = `${record["executionIndex"]}:${record["id"]}`;
+    if (outputsByPair.has(pair)) {
+      throw new UiContractError("incoherent_stream");
+    }
+    outputsByPair.set(pair, record);
+  }
+  const activeByDecision = new Map();
+  const violatedByDecision = new Map();
+  for (const record of records) {
+    if (record["record"] !== "decision_active_constraint" && record["record"] !== "decision_violated_relation") {
+      continue;
+    }
+    const isActive = record["record"] === "decision_active_constraint";
+    const byDecision = isActive ? activeByDecision : violatedByDecision;
+    const parent = decisionIndexByIndex.get(record["executionIndex"]);
+    if (parent === undefined) {
+      throw new UiContractError("incoherent_stream");
+    }
+    const list = byDecision.get(record["executionIndex"]) ?? [];
+    if (list.some((existing) => existing["position"] === record["position"])) {
+      throw new UiContractError("incoherent_stream");
+    }
+    list.push(record);
+    byDecision.set(record["executionIndex"], list);
+  }
+  for (const [index, list] of activeByDecision) {
+    list.sort((a, b) => a["position"] - b["position"]);
+    for (let at = 0; at < list.length; at += 1) {
+      if (list[at]["position"] !== at) {
+        throw new UiContractError("incoherent_stream");
+      }
+    }
+    const result = decisionIndexByIndex.get(index)["result"];
+    if (result !== null && result["status"] !== "selected" && result["status"] !== "uncovered") {
+      throw new UiContractError("incoherent_stream");
+    }
+  }
+  for (const [index, list] of violatedByDecision) {
+    list.sort((a, b) => a["position"] - b["position"]);
+    for (let at = 0; at < list.length; at += 1) {
+      if (list[at]["position"] !== at) {
+        throw new UiContractError("incoherent_stream");
+      }
+    }
+    const result = decisionIndexByIndex.get(index)["result"];
+    if (result === null || result["status"] !== "inconsistent_facts") {
+      throw new UiContractError("incoherent_stream");
+    }
+  }
+  const agentOutputs = [];
+  for (const record of records) {
+    if (record["record"] !== "agent_output") {
+      continue;
+    }
+    const parent = agentIndexByIndex.get(record["executionIndex"]);
+    agentOutputs.push(
+      Object.freeze({
+        executionIndex: record["executionIndex"],
+        id: record["id"],
+        digest: record["digest"],
+        stateId: parent["stateId"],
+        executionRole: parent["executionRole"],
+        phase: parent["phase"],
+      }),
+    );
+  }
+  const decisions = [];
+  for (const record of records) {
+    if (record["record"] !== "execution_decision") {
+      continue;
+    }
+    decisions.push(
+      Object.freeze({
+        index: record["index"],
+        stateId: record["stateId"],
+        executionRole: record["executionRole"],
+        phase: record["phase"],
+        inputDigest: record["inputDigest"],
+        result: record["result"],
+        activeConstraints: Object.freeze((activeByDecision.get(record["index"]) ?? []).map((child) =>
+          Object.freeze({ position: child["position"], id: child["id"] }),
+        )),
+        violatedRelations: Object.freeze((violatedByDecision.get(record["index"]) ?? []).map((child) =>
+          Object.freeze({ position: child["position"], id: child["id"] }),
+        )),
+      }),
+    );
+  }
+  return Object.freeze({
+    agentOutputs: Object.freeze(agentOutputs),
+    decisions: Object.freeze(decisions),
+  });
+}
+
+function s7Expectation(expected) {
+  if (!isRecord(expected)) {
+    throw new UiContractError("invalid_shape");
+  }
+  expectShape(expected, ["runId", "executionIndex", "outputId"]);
+  if (!isSafeId(expected["runId"]) || !isPositiveSafeIndex(expected["executionIndex"]) || !isSafeId(expected["outputId"])) {
+    throw new UiContractError("invalid_shape");
+  }
+  return Object.freeze({
+    runId: expected["runId"],
+    executionIndex: expected["executionIndex"],
+    outputId: expected["outputId"],
+  });
+}
+
+/**
+ * The dedicated parser of one P-2 agent-output content document
+ * (schema 1, kind `agent_output`): exact own keys, strict base64 with
+ * the decoded-length check, and the dense cursor rules of the shared
+ * chunk protocol. The digest is NOT checked here: the cross-source
+ * digest comparison belongs to the merge, where the typed reason is
+ * `artifact_modified`.
+ */
+export function parseAgentOutputDocument(document, expected) {
+  if (!isRecord(document)) {
+    throw new UiContractError("not_a_document");
+  }
+  if (document["schema_version"] !== IDENTITY_SCHEMA_VERSION) {
+    throw new UiContractError("unknown_schema_version");
+  }
+  if (document["kind"] !== "agent_output") {
+    throw new UiContractError("unknown_kind");
+  }
+  expectShape(document, ["schema_version", "kind", "run_id", "execution_index", "state_id", "output_id", "digest", "byte_count", "offset", "limit", "returned_byte_count", "next_offset", "data_base64"]);
+  const binding = expected === null ? null : s7Expectation(expected);
+  if (!isSafeId(expectString(document, "run_id"))) {
+    throw new UiContractError("invalid_shape");
+  }
+  const runId = document["run_id"];
+  if (binding !== null && runId !== binding["runId"]) {
+    throw new UiContractError("unexpected_run");
+  }
+  const executionIndex = expectPositiveInteger(document, "execution_index");
+  const stateId = expectSafeIdString(document, "state_id");
+  const outputId = expectSafeIdString(document, "output_id");
+  const digest = expectDigest(document["digest"]);
+  const byteCount = expectNonNegativeInteger(document, "byte_count");
+  const offset = expectNonNegativeInteger(document, "offset");
+  const limit = expectPositiveInteger(document, "limit");
+  const returnedByteCount = expectNonNegativeInteger(document, "returned_byte_count");
+  const nextOffsetValue = document["next_offset"];
+  if (nextOffsetValue !== null && !isPositiveSafeIndex(nextOffsetValue)) {
+    throw new UiContractError("invalid_shape");
+  }
+  if (typeof document["data_base64"] !== "string") {
+    throw new UiContractError("invalid_shape");
+  }
+  const data = expectBase64Bytes(document["data_base64"]);
+  if (data.byteLength !== returnedByteCount) {
+    throw new UiContractError("invalid_shape");
+  }
+  if (returnedByteCount > limit) {
+    throw new UiContractError("invalid_shape");
+  }
+  const end = offset + returnedByteCount;
+  if (!Number.isSafeInteger(end) || end > byteCount) {
+    throw new UiContractError("invalid_shape");
+  }
+  if (returnedByteCount === 0 && (end !== byteCount || nextOffsetValue !== null)) {
+    throw new UiContractError("invalid_shape");
+  }
+  if (end < byteCount && (nextOffsetValue === null || nextOffsetValue !== end || nextOffsetValue <= offset)) {
+    throw new UiContractError("invalid_shape");
+  }
+  if (nextOffsetValue !== null && nextOffsetValue !== end) {
+    throw new UiContractError("invalid_shape");
+  }
+  if (nextOffsetValue !== null && end === byteCount) {
+    throw new UiContractError("invalid_shape");
+  }
+  if (binding !== null && (executionIndex !== binding["executionIndex"] || outputId !== binding["outputId"])) {
+    throw new UiContractError("unexpected_selection");
+  }
+  return Object.freeze({
+    kind: "agent_output",
+    runId,
+    executionIndex,
+    stateId,
+    outputId,
+    digest,
+    byteCount,
+    offset,
+    limit,
+    returnedByteCount,
+    nextOffset: nextOffsetValue,
+    data,
+  });
+}
+
+/** The agent-output endpoint classifier: one well-formed chunk of the
+ * requested record, or one of the endpoint's documented failure
+ * envelopes. */
+export function parseAgentOutputEndpointDocument(document, expected) {
+  if (!isRecord(document)) {
+    throw new UiContractError("not_a_document");
+  }
+  if (document["schema_version"] !== IDENTITY_SCHEMA_VERSION) {
+    throw new UiContractError("unknown_schema_version");
+  }
+  if (document["kind"] === "agent_output") {
+    return parseAgentOutputDocument(document, expected);
+  }
+  if (document["kind"] === "error") {
+    return parseErrorDocument(document);
+  }
+  if (document["kind"] === "command_result") {
+    const model = parseCommandResultDocument(document);
+    if (model.outcome !== "failed") {
+      throw new UiContractError("unexpected_kind");
+    }
+    return model;
+  }
+  throw new UiContractError("unknown_kind");
+}
+
+/** The agent-output client: the expected response kind stays bound to
+ * the requested record through the request binding. */
+export async function requestAgentOutputJson(fetcher, path, init, expected) {
+  return requestJsonDocument(fetcher, path, init, (document) => parseAgentOutputEndpointDocument(document, expected));
+}
+
+/** The one URL builder of every agent-output request. */
+export function agentOutputRequestPath(runId, executionIndex, outputId, offset, limit) {
+  if (!isSafeId(runId) || !isSafeId(outputId) || !isPositiveSafeIndex(executionIndex)) {
+    throw new UiContractError("invalid_request");
+  }
+  if (!isSafeIndex(offset) || !isPositiveSafeIndex(limit) || limit > S7_BODY_RETAINED_BYTES_CAP) {
+    throw new UiContractError("invalid_cursor");
+  }
+  return `/v1/runs/${runId}/agent-outputs/${executionIndex}/${outputId}?offset=${offset}&limit=${limit}`;
+}
+
+/** The agent-output transport: a pass-through of the shared stream
+ * factory (the S7 slice adds no new AbortController owner). */
+export function createAgentOutputTransport(io) {
+  return createStreamTransport("fetchAgentOutput", io);
+}
+
+function s7WithTarget(state, target) {
+  return Object.freeze({ ...state, target });
+}
+
+function s7NewTarget(executionIndex, outputId, stateId, expectedDigest, epoch, readerId, initialLimit) {
+  return {
+    key: `output:${executionIndex}:${outputId}`,
+    executionIndex,
+    outputId,
+    stateId,
+    expectedDigest,
+    epoch,
+    readerId,
+    status: "requesting",
+    envelope: null,
+    cursor: 0,
+    inFlightLimit: initialLimit,
+    truncatedPending: initialLimit >= S7_BODY_RETAINED_BYTES_CAP,
+    chunkCount: 0,
+    retained: Object.freeze([]),
+    retainedBytes: 0,
+    decodedText: "",
+    decoder: null,
+    terminal: false,
+    truncated: false,
+    unavailable: false,
+    failure: null,
+  };
+}
+
+/** A transport retry keeps the retained bytes, the decoded prefix and
+ * the LIVE TextDecoder state (destroying either on a non-zero-cursor
+ * retry would discard the pending multi-byte continuation). */
+function s7TransportFailure(target, layer, reason) {
+  return Object.freeze({
+    ...target,
+    status: "failed",
+    failure: Object.freeze({ layer, reason }),
+  });
+}
+
+/** A contract failure destroys the buffered bytes, the decoded prefix
+ * and the decoder; nothing partially renders and only an explicit
+ * reload restarts the section. */
+function s7ContractFailure(target, reason) {
+  return Object.freeze({
+    ...target,
+    status: "failed",
+    failure: Object.freeze({ layer: "contract", reason }),
+    decoder: null,
+    decodedText: "",
+    retained: Object.freeze([]),
+    retainedBytes: 0,
+    cursor: 0,
+  });
+}
+
+/** The stable unavailable termination of an unsupported output kind
+ * (a `directory` port): no retry, no further desire, the row and the
+ * rest of the section stay intact. */
+function s7Unavailable(target, layer, reason) {
+  return Object.freeze({
+    ...target,
+    status: "unavailable",
+    unavailable: true,
+    failure: Object.freeze({ layer, reason }),
+    decoder: null,
+    decodedText: "",
+    retained: Object.freeze([]),
+  });
+}
+
+/**
+ * The one merge of one accepted agent-output chunk. The request
+ * binding (triple cursor equality), the first-chunk record binding
+ * (run, execution, state, output and the cross-source digest), the
+ * envelope immutability of every later chunk and the retained-cap
+ * rules run BEFORE any decode; every violation is a typed contract
+ * failure. The streaming decoder is created on the first chunk and
+ * survives the merges; the terminal chunk flushes it. There is no
+ * separate verification phase: the merge checks are the integrity
+ * checks, so a terminal chunk publishes the full decoded text.
+ */
+export function applyAgentOutputChunk(state, model, requestedOffset, requestedLimit, requestReaderId) {
+  if (!isReviewState(state) || state["target"] === null || !isRecord(model) || model["kind"] !== "agent_output") {
+    throw new UiContractError("invalid_state");
+  }
+  const target = state["target"];
+  if (requestedOffset !== target["cursor"]) {
+    throw new UiContractError("stale_request");
+  }
+  if (requestReaderId !== target["readerId"]) {
+    throw new UiContractError("stale_reader");
+  }
+  if (
+    typeof requestedOffset !== "number" ||
+    !Number.isSafeInteger(requestedOffset) ||
+    requestedOffset < 0 ||
+    typeof requestedLimit !== "number" ||
+    !Number.isSafeInteger(requestedLimit) ||
+    requestedLimit < 1
+  ) {
+    throw new UiContractError("invalid_cursor");
+  }
+  if (model["offset"] !== requestedOffset || model["limit"] !== requestedLimit) {
+    throw new UiContractError("request_mismatch");
+  }
+  if (target["envelope"] === null) {
+    if (
+      model["runId"] !== state["runId"] ||
+      model["executionIndex"] !== target["executionIndex"] ||
+      model["stateId"] !== target["stateId"] ||
+      model["outputId"] !== target["outputId"] ||
+      model["digest"] !== target["expectedDigest"]
+    ) {
+      throw new UiContractError("artifact_modified");
+    }
+  } else if (
+    target["envelope"]["digest"] !== model["digest"] ||
+    target["envelope"]["stateId"] !== model["stateId"] ||
+    target["envelope"]["byteCount"] !== model["byteCount"]
+  ) {
+    throw new UiContractError("envelope_drift");
+  }
+  if (target["retainedBytes"] + model["returnedByteCount"] > S7_BODY_RETAINED_BYTES_CAP) {
+    throw new UiContractError("retention_cap");
+  }
+  const chunk = model["data"];
+  const terminal = model["nextOffset"] === null;
+  if (!terminal && target["truncatedPending"]) {
+    throw new UiContractError("retention_cap");
+  }
+  const retainedBytes = target["retainedBytes"] + model["returnedByteCount"];
+  const retained = Object.freeze([...target["retained"], chunk]);
+  const capTruncated = !terminal && retainedBytes === S7_BODY_RETAINED_BYTES_CAP;
+  let decoder = target["decoder"];
+  if (decoder === null) {
+    try {
+      decoder = new TextDecoder("utf-8", { fatal: true });
+    } catch {
+      throw new UiContractError("unsupported_environment");
+    }
+  }
+  let decodedText = target["decodedText"];
+  try {
+    decodedText += decoder.decode(chunk, { stream: !terminal });
+  } catch {
+    throw new UiContractError("decode_failed");
+  }
+  const envelope =
+    target["envelope"] === null
+      ? Object.freeze({
+          digest: model["digest"],
+          stateId: model["stateId"],
+          byteCount: model["byteCount"],
+        })
+      : target["envelope"];
+  const nextTarget = Object.freeze({
+    ...target,
+    status: capTruncated ? "truncated" : terminal ? "ready" : "streaming",
+    envelope,
+    cursor: capTruncated ? retainedBytes : terminal ? target["cursor"] + model["returnedByteCount"] : model["nextOffset"],
+    readerId: target["readerId"] + 1,
+    chunkCount: target["chunkCount"] + 1,
+    retained,
+    retainedBytes,
+    decodedText,
+    decoder: capTruncated ? null : decoder,
+    terminal,
+    truncated: capTruncated || (target["truncatedPending"] && terminal),
+    truncatedPending: capTruncated ? true : target["truncatedPending"],
+  });
+  return s7WithTarget(state, nextTarget);
+}
+
+/**
+ * One derivation of the rendered view; pure over the state records.
+ * The coherence pass ran at the completing page merge, so the rows
+ * derive straight from the complete stream (or nothing renders while
+ * the stream is partial). The D1 digest values are opaque text here
+ * and never compared against the accepted-output digests.
+ */
+export function deriveReviewView(state) {
+  if (!isReviewState(state)) {
+    throw new UiContractError("invalid_state");
+  }
+  const identity = state["identity"];
+  const complete = identity["loaded"] === true && identity["nextAfter"] === null;
+  let rows = null;
+  if (complete) {
+    rows = verifyAcceptedOutputIdentityStream(identity["records"]);
+  }
+  let target = null;
+  if (state["target"] !== null) {
+    const live = state["target"];
+    // the fail-closed publication policy: the streamed prefix (every
+    // surviving chunk) publishes during the whole streaming flow; the
+    // truncated prefix stays published as explicitly unverified and a
+    // contract failure destroys everything
+    const publish = live["status"] === "ready" || live["status"] === "truncated" || live["status"] === "streaming";
+    target = Object.freeze({
+      executionIndex: live["executionIndex"],
+      outputId: live["outputId"],
+      status: live["status"],
+      failure: live["failure"],
+      byteCount: live["envelope"] === null ? null : live["envelope"]["byteCount"],
+      retainedBytes: live["retainedBytes"],
+      truncated: live["truncated"],
+      digest: live["envelope"] === null ? null : live["envelope"]["digest"],
+      text: publish ? live["decodedText"] : null,
+      unavailable: live["unavailable"] === true,
+    });
+  }
+  return Object.freeze({
+    complete,
+    error: state["error"],
+    staleCleared: state["staleCleared"],
+    agentOutputs: rows === null ? Object.freeze([]) : rows["agentOutputs"],
+    decisions: rows === null ? Object.freeze([]) : rows["decisions"],
+    target,
+  });
+}
+
+/**
+ * The closed state machine of the Review section (S7): one pinned
+ * identity stream (the third independent consumer) and the single
+ * live AcceptedOutputViewer target. `stale_snapshot` (or any failed
+ * identity load) clears the derived view and waits; D1 stays owned by
+ * `renderRunDetail` throughout. Never POSTs, never timers, never
+ * browser storage.
+ */
+export function createReviewViewer(io) {
+  if (!isRecord(io) || !isRecord(io["identityTransport"]) || !isRecord(io["agentOutputTransport"]) || typeof io["onState"] !== "function") {
+    throw new UiContractError("invalid_transport_io");
+  }
+  const identityTransport = io["identityTransport"];
+  const agentOutputTransport = io["agentOutputTransport"];
+  const onState = io["onState"];
+  let state = null;
+  let disposed = false;
+  let nextEpoch = 1;
+  let nextReaderId = 1;
+  let identityInFlight = false;
+  let outputInFlight = false;
+
+  const publish = () => {
+    onState(state);
+  };
+
+  const alive = () => !disposed;
+
+  /** Any failed identity outcome clears the whole derived view (D1
+   * unaffected) and waits for the next applied revision or Reload. */
+  const clearForRefresh = () => {
+    if (!alive() || state === null) {
+      return;
+    }
+    state = Object.freeze({
+      ...createReviewState(state["runId"], state["pin"]),
+      staleCleared: true,
+    });
+    publish();
+  };
+
+  /** The typed coherence failure: the same clear plus the stated
+   * reason; only an explicit reload restarts it. */
+  const coherenceFailure = (reason) => {
+    if (!alive() || state === null) {
+      return;
+    }
+    state = Object.freeze({
+      ...createReviewState(state["runId"], state["pin"]),
+      staleCleared: true,
+      error: Object.freeze({ layer: "contract", reason }),
+    });
+    publish();
+  };
+
+  const failTarget = (next) => {
+    if (!alive() || state === null || state["target"] === null) {
+      return;
+    }
+    state = s7WithTarget(state, next);
+    publish();
+  };
+
+  const s7OutcomeFailure = (result) => {
+    if (result === undefined || result.ok !== true) {
+      const failure = result !== undefined && result.ok === false ? result.failure : null;
+      return failure === null ? { layer: "transport", reason: "network_error" } : { layer: failure.layer, reason: failure.reason };
+    }
+    const model = result.model;
+    if (model !== null && typeof model === "object") {
+      if (model.kind === "error") {
+        return { layer: model.layer, reason: model.reason };
+      }
+      if (model.kind === "command_result") {
+        return { layer: "orchestrator", reason: model.reason ?? "failed" };
+      }
+    }
+    return null;
+  };
+
+  const requestIdentity = (runId, after, kind, pin) => {
+    if (!alive() || state === null) {
+      return;
+    }
+    identityInFlight = true;
+    identityTransport.request({
+      runId,
+      kind,
+      path: identityRequestPath(runId, after, pin, IDENTITY_PAGE_LIMIT),
+      onApplied: (result) => {
+        identityInFlight = false;
+        const live = state;
+        if (!alive() || live === null || live["runId"] !== runId) {
+          return;
+        }
+        if (result === undefined || result.ok === false || result.model.kind !== "identity") {
+          clearForRefresh();
+          return;
+        }
+        try {
+          state = applyReviewIdentityPage(live, result.model, after);
+        } catch (error) {
+          if (error instanceof UiContractError) {
+            if (error.reason === "incoherent_stream") {
+              coherenceFailure(error.reason);
+            } else {
+              clearForRefresh();
+            }
+            return;
+          }
+          throw error;
+        }
+        publish();
+      },
+    });
+  };
+
+  const requestChunk = (targetAtIssue, offset, limit, kind) => {
+    if (!alive() || state === null || state["target"] === null) {
+      return;
+    }
+    const live = state["target"];
+    if (live["key"] !== targetAtIssue["key"] || live["epoch"] !== targetAtIssue["epoch"]) {
+      return;
+    }
+    outputInFlight = true;
+    agentOutputTransport.request({
+      runId: state["runId"],
+      kind,
+      binding: Object.freeze({ runId: state["runId"], executionIndex: live["executionIndex"], outputId: live["outputId"] }),
+      path: agentOutputRequestPath(state["runId"], live["executionIndex"], live["outputId"], offset, limit),
+      onApplied: (result) => {
+        outputInFlight = false;
+        const nowLive = state;
+        if (
+          !alive() ||
+          nowLive === null ||
+          nowLive["target"] === null ||
+          nowLive["target"]["key"] !== targetAtIssue["key"] ||
+          nowLive["target"]["epoch"] !== targetAtIssue["epoch"]
+        ) {
+          return;
+        }
+        const endpointFailure = s7OutcomeFailure(result);
+        if (endpointFailure !== null) {
+          if (endpointFailure.reason === "unsupported_output_kind") {
+            failTarget(s7Unavailable(nowLive["target"], endpointFailure.layer, endpointFailure.reason));
+            return;
+          }
+          failTarget(s7TransportFailure(nowLive["target"], endpointFailure.layer, endpointFailure.reason));
+          return;
+        }
+        try {
+          state = applyAgentOutputChunk(state, result.model, offset, limit, targetAtIssue["readerId"]);
+        } catch (error) {
+          if (error instanceof UiContractError) {
+            failTarget(s7ContractFailure(state["target"], error.reason));
+            return;
+          }
+          throw error;
+        }
+        publish();
+      },
+    });
+  };
+
+  const initialChunkLimit = () => Math.min(S7_AGENT_OUTPUT_CHUNK_LIMIT_DEFAULT, S7_BODY_RETAINED_BYTES_CAP);
+  const continuationChunkLimit = (target) => Math.min(S7_AGENT_OUTPUT_CHUNK_LIMIT_DEFAULT, S7_BODY_RETAINED_BYTES_CAP - target["retainedBytes"]);
+
+  const liveRecord = (executionIndex, outputId) => {
+    const live = state;
+    if (live === null || live["identity"]["loaded"] !== true || live["identity"]["nextAfter"] !== null) {
+      return null;
+    }
+    try {
+      const rows = verifyAcceptedOutputIdentityStream(live["identity"]["records"]);
+      for (const row of rows["agentOutputs"]) {
+        if (row["executionIndex"] === executionIndex && row["id"] === outputId) {
+          return row;
+        }
+      }
+      return null;
+    } catch (error) {
+      if (error instanceof UiContractError) {
+        return null;
+      }
+      throw error;
+    }
+  };
+
+  return Object.freeze({
+    inspectApplied(runModel) {
+      if (disposed || !isRecord(runModel) || runModel["kind"] !== "run" || !isSafeId(runModel["runId"]) || !isPositiveSafeIndex(runModel["revision"])) {
+        return;
+      }
+      const runId = runModel["runId"];
+      const revision = runModel["revision"];
+      if (state === null || state["runId"] !== runId || state["pin"] !== revision) {
+        identityTransport.invalidate();
+        agentOutputTransport.invalidate();
+        identityInFlight = false;
+        outputInFlight = false;
+        state = createReviewState(runId, revision);
+        requestIdentity(runId, 0, "initial", revision);
+        publish();
+        return;
+      }
+      if (state["staleCleared"] || state["error"] !== null) {
+        return;
+      }
+      if (!state["identity"]["loaded"] && !identityInFlight) {
+        requestIdentity(runId, 0, "initial", state["pin"]);
+        publish();
+      }
+    },
+    openOutput(executionIndex, outputId) {
+      if (!alive() || state === null) {
+        throw new UiContractError("invalid_state");
+      }
+      if (!isPositiveSafeIndex(executionIndex) || !isSafeId(outputId)) {
+        throw new UiContractError("invalid_request");
+      }
+      if (state["error"] !== null || state["staleCleared"]) {
+        return;
+      }
+      const row = liveRecord(executionIndex, outputId);
+      if (row === null) {
+        return;
+      }
+      const live = state["target"];
+      if (outputInFlight && live !== null && live["status"] === "requesting" && live["executionIndex"] === executionIndex && live["outputId"] === outputId) {
+        return;
+      }
+      agentOutputTransport.invalidate();
+      outputInFlight = false;
+      const readerId = nextReaderId;
+      nextReaderId += 1;
+      const target = Object.freeze({
+        ...s7NewTarget(executionIndex, outputId, row["stateId"], row["digest"], nextEpoch, readerId, initialChunkLimit()),
+      });
+      nextEpoch += 1;
+      state = s7WithTarget(state, target);
+      publish();
+      requestChunk(target, 0, initialChunkLimit(), "initial");
+    },
+    loadMoreIdentity() {
+      if (!alive() || state === null || state["error"] !== null || state["staleCleared"] || identityInFlight) {
+        return;
+      }
+      const stream = state["identity"];
+      if (!stream["loaded"] || stream["nextAfter"] === null) {
+        return;
+      }
+      requestIdentity(state["runId"], stream["nextAfter"], "continuation", state["pin"]);
+    },
+    loadMoreChunk() {
+      if (!alive() || state === null || state["target"] === null) {
+        return;
+      }
+      const target = state["target"];
+      if (target["failure"] !== null || target["terminal"] || target["truncatedPending"] || outputInFlight) {
+        return;
+      }
+      const remaining = S7_BODY_RETAINED_BYTES_CAP - target["retainedBytes"];
+      if (remaining <= 0 || target["cursor"] >= S7_BODY_RETAINED_BYTES_CAP) {
+        return;
+      }
+      const limit = continuationChunkLimit(target);
+      const readerId = nextReaderId;
+      nextReaderId += 1;
+      state = s7WithTarget(state, Object.freeze({ ...target, inFlightLimit: limit, readerId }));
+      requestChunk(state["target"], target["cursor"], limit, "continuation");
+    },
+    retryChunk() {
+      if (!alive() || state === null || state["target"] === null || outputInFlight) {
+        return;
+      }
+      const target = state["target"];
+      if (target["failure"] === null || target["unavailable"] || target["failure"]["layer"] !== "transport") {
+        return;
+      }
+      agentOutputTransport.invalidate();
+      outputInFlight = false;
+      const readerId = nextReaderId;
+      nextReaderId += 1;
+      // the same target identity, the SAME decoder and the retained
+      // bytes survive: the continuation decodes with the live decoder
+      state = s7WithTarget(
+        state,
+        Object.freeze({
+          ...target,
+          status: target["retainedBytes"] > 0 ? "streaming" : "requesting",
+          failure: null,
+          readerId,
+          inFlightLimit: Math.min(S7_AGENT_OUTPUT_CHUNK_LIMIT_DEFAULT, S7_BODY_RETAINED_BYTES_CAP - target["retainedBytes"]),
+        }),
+      );
+      publish();
+      requestChunk(state["target"], target["cursor"], Math.min(S7_AGENT_OUTPUT_CHUNK_LIMIT_DEFAULT, S7_BODY_RETAINED_BYTES_CAP - target["retainedBytes"]), "continuation");
+    },
+    closeOutput() {
+      if (!alive() || state === null || state["target"] === null) {
+        return;
+      }
+      agentOutputTransport.invalidate();
+      outputInFlight = false;
+      state = s7WithTarget(state, null);
+      publish();
+    },
+    reload() {
+      if (!alive() || state === null || identityInFlight) {
+        return;
+      }
+      identityTransport.invalidate();
+      agentOutputTransport.invalidate();
+      identityInFlight = false;
+      outputInFlight = false;
+      state = createReviewState(state["runId"], state["pin"]);
+      publish();
+      requestIdentity(state["runId"], 0, "initial", state["pin"]);
+    },
+    reset() {
+      identityTransport.invalidate();
+      agentOutputTransport.invalidate();
+      identityInFlight = false;
+      outputInFlight = false;
+      state = null;
+      publish();
+    },
+    currentState() {
+      return state;
+    },
+    dispose() {
+      disposed = true;
+      identityTransport.invalidate();
+      agentOutputTransport.invalidate();
+      state = null;
+      publish();
+    },
+  });
+}
+
 /* Thin DOM adapter: createElement/textContent only.                   */
 /* ------------------------------------------------------------------ */
 
@@ -8487,6 +9404,7 @@ function renderRunDetail(model) {
     outputsBody.appendChild(row);
   }
   document.getElementById("outputs-table").hidden = false;
+  document.getElementById("review-section").hidden = false;
 }
 
 /* S1 REGION START -------------------------------------------------- */
@@ -9147,6 +10065,14 @@ function showRunModel(model, options = {}) {
     planTasksViewer.inspectApplied(model);
     renderPlanTasks(planTasksViewer.currentState());
   }
+  // the applied authoritative inspect provides the pin and drives the
+  // review section's own pinned identity GET (S7: the third consumer;
+  // D1 stays owned by renderRunDetail)
+  ensureReviewFor(model.runId);
+  if (reviewViewer !== null) {
+    reviewViewer.inspectApplied(model);
+    renderReview(reviewViewer.currentState());
+  }
   renderRunRail(model);
   renderTimelineMeta();
   maybeTailEvents(model);
@@ -9284,6 +10210,7 @@ function inspectRun(runId) {
   document.getElementById("inspect-selected").hidden = false;
   document.getElementById("run-detail").hidden = true;
   document.getElementById("outputs-table").hidden = true;
+  document.getElementById("review-section").hidden = true;
   document.getElementById("run-controls").replaceChildren();
   // The initial `after=0` load belongs to the operation that creates a
   // new timeline snapshot: the first selection of a run (or its
@@ -10309,6 +11236,270 @@ function ensurePlanTasksFor(runId) {
     resetPlanTasksDom();
   }
   document.getElementById("plan-tasks-section").hidden = false;
+}
+
+/* Review section (S7): the thin DOM adapter of the third identity
+ * stream and the AcceptedOutputViewer. D1 (the run-outputs table)
+ * stays owned by renderRunDetail; this adapter renders only the
+ * identity-derived rows and the content panel. */
+
+let reviewViewer = null;
+let reviewRunId = null;
+
+const reviewIdentityTransport = createIdentityTransport({
+  fetchIdentity: (path, runId, signal) => requestIdentityJson(fetchImplementation, path, { signal }, runId),
+  onStarted: () => {
+    for (const id of ["review-identity-load-more", "review-reload", "review-output-load-more", "review-output-retry"]) {
+      document.getElementById(id).disabled = true;
+    }
+  },
+  onSettled: () => {
+    for (const id of ["review-identity-load-more", "review-reload", "review-output-load-more", "review-output-retry"]) {
+      document.getElementById(id).disabled = false;
+    }
+  },
+});
+
+const reviewOutputTransport = createAgentOutputTransport({
+  fetchAgentOutput: (path, runId, signal, binding) => requestAgentOutputJson(fetchImplementation, path, { signal }, binding === undefined ? null : binding),
+  onStarted: () => {
+    for (const id of ["review-identity-load-more", "review-reload", "review-output-load-more", "review-output-retry"]) {
+      document.getElementById(id).disabled = true;
+    }
+  },
+  onSettled: () => {
+    for (const id of ["review-identity-load-more", "review-reload", "review-output-load-more", "review-output-retry"]) {
+      document.getElementById(id).disabled = false;
+    }
+  },
+});
+
+function s7DecisionStatusText(row) {
+  const result = row.result;
+  if (result === null) {
+    return "result: null";
+  }
+  if (result.status === "selected") {
+    return `selected ${result.outcome} (decision ${result.decision}, rule ${result.ruleId})`;
+  }
+  if (result.status === "invalid_facts") {
+    return `invalid_facts (reason ${result.reason === null ? "–" : result.reason}, fact ${result.factId === null ? "–" : result.factId}, type ${result.actualType === null ? "–" : result.actualType})`;
+  }
+  if (result.status === "uncovered") {
+    return "uncovered";
+  }
+  return "inconsistent_facts";
+}
+
+function s7DecisionChildrenText(row) {
+  const parts = [];
+  for (const child of row.activeConstraints) {
+    parts.push(`active ${child.position}:${child.id}`);
+  }
+  for (const child of row.violatedRelations) {
+    parts.push(`violated ${child.position}:${child.id}`);
+  }
+  return parts.join(", ");
+}
+
+function resetReviewDom() {
+  document.getElementById("review-meta").textContent = "";
+  document.getElementById("review-status").textContent = "";
+  document.getElementById("review-outputs-body").replaceChildren();
+  document.getElementById("review-decisions-body").replaceChildren();
+  document.getElementById("review-output-panel").hidden = true;
+  document.getElementById("review-output-body").hidden = true;
+  document.getElementById("review-output-body").textContent = "";
+  document.getElementById("review-identity-load-more").hidden = true;
+  document.getElementById("review-reload").hidden = true;
+  document.getElementById("review-output-load-more").hidden = true;
+  document.getElementById("review-output-retry").hidden = true;
+}
+
+function renderReview(state) {
+  const section = document.getElementById("review-section");
+  if (section === null || section.hidden) {
+    return;
+  }
+  const meta = document.getElementById("review-meta");
+  const status = document.getElementById("review-status");
+  const loadMore = document.getElementById("review-identity-load-more");
+  document.getElementById("review-reload").hidden = false;
+  if (state === null) {
+    return;
+  }
+  if (state.error !== null) {
+    meta.textContent = `Review stream: failed · revision ${String(state.pin)}`;
+    status.textContent = `The review stream could not be loaded (${state.error.layer}: ${state.error.reason}). Reload or wait for the next inspect refresh.`;
+    loadMore.hidden = true;
+    document.getElementById("review-outputs-body").replaceChildren();
+    document.getElementById("review-decisions-body").replaceChildren();
+    document.getElementById("review-output-panel").hidden = true;
+    return;
+  }
+  if (state.staleCleared) {
+    meta.textContent = `Review stream: cleared after a stale snapshot or a failed load · revision ${String(state.pin)}`;
+    status.textContent = "The review data was cleared; it reloads with the next inspect refresh, or press Reload.";
+    loadMore.hidden = true;
+    document.getElementById("review-outputs-body").replaceChildren();
+    document.getElementById("review-decisions-body").replaceChildren();
+    document.getElementById("review-output-panel").hidden = true;
+    return;
+  }
+  const identity = state.identity;
+  const complete = identity.loaded && identity.nextAfter === null;
+  meta.textContent = `Review stream: ${identity.loaded ? `loaded to ${identity.cursor}${complete ? " (complete)" : " (more available)"}` : "not loaded"} · revision ${identity.loaded ? String(state.pin) : "–"}`;
+  status.textContent = identity.loaded ? "" : "The pinned review stream is loading…";
+  loadMore.hidden = identity.nextAfter === null || !identity.loaded;
+  let derived;
+  try {
+    derived = deriveReviewView(state);
+  } catch (error) {
+    if (error instanceof UiContractError) {
+      status.textContent = `contract: ${error.reason}`;
+      return;
+    }
+    throw error;
+  }
+  const outputsBody = document.getElementById("review-outputs-body");
+  const decisionsBody = document.getElementById("review-decisions-body");
+  if (!derived.complete) {
+    outputsBody.replaceChildren();
+    decisionsBody.replaceChildren();
+    const note = document.createElement("p");
+    note.className = "lh-partial";
+    note.textContent = "The pinned review stream is not complete yet; the accepted outputs, the decision records and the Open buttons appear once it is.";
+    outputsBody.appendChild(note);
+    s7RenderOutputPanel(derived);
+    return;
+  }
+  outputsBody.replaceChildren();
+  for (const row of derived.agentOutputs) {
+    const tr = document.createElement("tr");
+    for (const cell of [
+      String(row["executionIndex"]),
+      row["stateId"],
+      row["executionRole"] === null ? "–" : row["executionRole"],
+      row["phase"] === null ? "–" : row["phase"],
+      row["id"],
+      row["digest"],
+    ]) {
+      const td = document.createElement("td");
+      td.textContent = cell;
+      tr.appendChild(td);
+    }
+    const actionCell = document.createElement("td");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.id = `review-output-open-${row["executionIndex"]}-${row["id"]}`;
+    button.textContent = "Open";
+    const rowAtBind = row;
+    button.addEventListener("click", () => {
+      clearMessages();
+      try {
+        reviewViewer.openOutput(rowAtBind["executionIndex"], rowAtBind["id"]);
+      } catch (error) {
+        if (error instanceof UiContractError) {
+          status.textContent = `contract: ${error.reason}`;
+          return;
+        }
+        throw error;
+      }
+      renderReview(reviewViewer.currentState());
+    });
+    actionCell.appendChild(button);
+    tr.appendChild(actionCell);
+    outputsBody.appendChild(tr);
+  }
+  decisionsBody.replaceChildren();
+  for (const row of derived.decisions) {
+    const tr = document.createElement("tr");
+    const cells = [
+      String(row["index"]),
+      row["stateId"],
+      row["executionRole"] === null ? "–" : row["executionRole"],
+      row["phase"] === null ? "–" : row["phase"],
+      row["inputDigest"],
+    ];
+    for (const cell of cells) {
+      const td = document.createElement("td");
+      td.textContent = cell;
+      tr.appendChild(td);
+    }
+    const resultCell = document.createElement("td");
+    const childrenText = s7DecisionChildrenText(row);
+    resultCell.textContent = childrenText === "" ? s7DecisionStatusText(row) : `${s7DecisionStatusText(row)} · ${childrenText}`;
+    tr.appendChild(resultCell);
+    decisionsBody.appendChild(tr);
+  }
+  s7RenderOutputPanel(derived);
+}
+
+function s7RenderOutputPanel(derived) {
+  const panel = document.getElementById("review-output-panel");
+  const view = derived.target;
+  if (view === null) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  document.getElementById("review-output-title").textContent = `output ${view.outputId} of execution ${view.executionIndex}`;
+  let statusText;
+  if (view.unavailable) {
+    statusText = "This output kind has no served content (accepted metadata only).";
+  } else if (view.failure !== null) {
+    statusText = `Failed (${view.failure.layer}: ${view.failure.reason}).`;
+  } else if (view.status === "requesting") {
+    statusText = "Requesting content chunks…";
+  } else if (view.status === "streaming") {
+    statusText = `Streaming content (${view.retainedBytes} bytes retained${view.byteCount === null ? "" : ` of ${view.byteCount}`})…`;
+  } else if (view.status === "truncated") {
+    statusText = `Truncated at the ${S7_BODY_RETAINED_BYTES_CAP} retained-byte cap; the digest of the full output is unverified (truncated).`;
+  } else {
+    statusText = `Loaded; the served digest is bound to the durable record (${digestShorthand(view.digest === null ? "" : view.digest)}…).`;
+  }
+  document.getElementById("review-output-status").textContent = statusText;
+  const metaParts = [];
+  if (view.digest !== null) {
+    metaParts.push(`served sha256 ${digestShorthand(view.digest)}…`);
+  }
+  if (view.byteCount !== null) {
+    metaParts.push(`${view.byteCount} bytes`);
+  }
+  document.getElementById("review-output-meta").textContent = metaParts.join(" · ");
+  const text = document.getElementById("review-output-body");
+  if (view.text === null) {
+    text.hidden = true;
+    text.textContent = "";
+  } else {
+    text.hidden = false;
+    text.textContent = view.text;
+  }
+  document.getElementById("review-output-load-more").hidden = view.status !== "streaming";
+  document.getElementById("review-output-retry").hidden = !(view.failure !== null && view.failure.layer === "transport" && !view.unavailable);
+}
+
+/** The review section of the selected run: the viewer lives for the
+ * whole page and resets its streams on every run or applied-revision
+ * change; `inspectApplied` (called from the applied inspect flow)
+ * issues the initial pinned GET; content opens only on the explicit
+ * `Open` press of a completed stream. The D1 (`outputs-table`) row
+ * content stays owned by `renderRunDetail`. */
+function ensureReviewFor(runId) {
+  const runChanged = reviewRunId !== runId;
+  if (reviewViewer === null) {
+    reviewViewer = createReviewViewer({
+      identityTransport: reviewIdentityTransport,
+      agentOutputTransport: reviewOutputTransport,
+      onState: (state) => renderReview(state),
+    });
+  }
+  if (runChanged) {
+    reviewViewer.reset();
+    reviewRunId = runId;
+    resetReviewDom();
+  }
+  document.getElementById("review-section").hidden = false;
 }
 
 function digestShorthand(digest) {
@@ -11578,6 +12769,40 @@ function boot() {
       planTasksViewer.retryPlanContent();
     }
     renderPlanTasks(planTasksViewer === null ? null : planTasksViewer.currentState());
+  });
+  document.getElementById("review-identity-load-more").addEventListener("click", () => {
+    clearMessages();
+    if (reviewViewer !== null) {
+      reviewViewer.loadMoreIdentity();
+    }
+  });
+  document.getElementById("review-reload").addEventListener("click", () => {
+    clearMessages();
+    if (reviewViewer !== null) {
+      reviewViewer.reload();
+    }
+    renderReview(reviewViewer === null ? null : reviewViewer.currentState());
+  });
+  document.getElementById("review-output-load-more").addEventListener("click", () => {
+    clearMessages();
+    if (reviewViewer !== null) {
+      reviewViewer.loadMoreChunk();
+    }
+    renderReview(reviewViewer === null ? null : reviewViewer.currentState());
+  });
+  document.getElementById("review-output-retry").addEventListener("click", () => {
+    clearMessages();
+    if (reviewViewer !== null) {
+      reviewViewer.retryChunk();
+    }
+    renderReview(reviewViewer === null ? null : reviewViewer.currentState());
+  });
+  document.getElementById("review-output-close").addEventListener("click", () => {
+    clearMessages();
+    if (reviewViewer !== null) {
+      reviewViewer.closeOutput();
+    }
+    renderReview(reviewViewer === null ? null : reviewViewer.currentState());
   });
   document.getElementById("lh-compare-apply").addEventListener("click", () => {
     const valueA = document.getElementById("lh-compare-a").value;

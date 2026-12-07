@@ -51,13 +51,6 @@
       <dt>Identity</dt><dd id="detail-identity" class="rail-line"></dd>
       <dt>Project apply</dt><dd id="detail-apply-capability" class="rail-line" hidden></dd>
     </dl>
-    <table id="outputs-table" hidden>
-      <caption>Run outputs</caption>
-      <thead>
-        <tr><th scope="col">Output</th><th scope="col">Type</th><th scope="col">Required</th><th scope="col">Present</th><th scope="col">Digest</th></tr>
-      </thead>
-      <tbody id="outputs-body"></tbody>
-    </table>
     <div id="project-changes-section" hidden>
       <h3 id="project-changes-heading">Project changes</h3>
       <p class="logs-note">Read-only view of the run workspace changes relative to the durable project baseline. The registered project is not modified.</p>
@@ -236,6 +229,53 @@
           <button type="button" id="pt-plan-retry" hidden>Retry plan</button>
         </div>
       </div>
+    </div>
+    <div id="review-section" hidden>
+      <h3 id="review-heading">Review</h3>
+      <p id="review-status" aria-live="polite" class="lh-status"></p>
+      <div class="lh-streams">
+        <p id="review-meta" class="lh-meta"></p>
+        <div class="events-actions">
+          <button type="button" id="review-identity-load-more" hidden>Load more ledger</button>
+          <button type="button" id="review-reload" hidden>Reload section</button>
+        </div>
+      </div>
+      <table id="outputs-table" hidden>
+        <caption>Run outputs</caption>
+        <thead>
+          <tr><th scope="col">Output</th><th scope="col">Type</th><th scope="col">Required</th><th scope="col">Present</th><th scope="col">Digest</th></tr>
+        </thead>
+        <tbody id="outputs-body"></tbody>
+      </table>
+      <h4 class="lh-subheading">Accepted outputs</h4>
+      <table id="review-outputs-table">
+        <caption>Accepted agent outputs of this run</caption>
+        <thead>
+          <tr><th scope="col">Execution</th><th scope="col">State</th><th scope="col">Role</th><th scope="col">Phase</th><th scope="col">Output</th><th scope="col">Digest</th><th scope="col">Open</th></tr>
+        </thead>
+        <tbody id="review-outputs-body"></tbody>
+      </table>
+      <h4 class="lh-subheading">Decision records</h4>
+      <table id="review-decisions-table">
+        <caption>Decision executions and their durable facts</caption>
+        <thead>
+          <tr><th scope="col">Execution</th><th scope="col">State</th><th scope="col">Role</th><th scope="col">Phase</th><th scope="col">Input digest</th><th scope="col">Result</th></tr>
+        </thead>
+        <tbody id="review-decisions-body"></tbody>
+      </table>
+      <div id="review-output-panel" hidden>
+        <h4 class="lh-subheading">Accepted output</h4>
+        <p id="review-output-title" class="lh-meta"></p>
+        <p id="review-output-status" class="lh-status"></p>
+        <p id="review-output-meta" class="lh-meta"></p>
+        <pre id="review-output-body"></pre>
+        <div class="events-actions">
+          <button type="button" id="review-output-load-more" hidden>Load more content</button>
+          <button type="button" id="review-output-retry" hidden>Retry content</button>
+          <button type="button" id="review-output-close">Close</button>
+        </div>
+      </div>
+      <p id="review-secrets-note" class="lh-meta">Accepted output content may contain secrets and is not redacted.</p>
     </div>
   </section>
   <section id="new-run-section" aria-labelledby="new-run-heading">

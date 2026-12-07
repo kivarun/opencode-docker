@@ -542,8 +542,8 @@ describe("ui events model: source restrictions of the events layer", () => {
     // stream owners (the identity page merge, the bindings page merge
     // and their shared page-acceptance core)
     // since S6 the plan/tasks slice adds its own ledger page merges
-    // (the pinned identity ledger page and the plan revision page), so
-    // the stale_page sites grow by exactly the two new merges
-    expect(appSource.split('"stale_page"').length - 1).toBe(7);
+    // (the pinned identity ledger page and the plan revision page) and
+    // S7 adds the review page merge, so the total is now nine
+    expect(appSource.split('"stale_page"').length - 1).toBe(9);
   });
 });

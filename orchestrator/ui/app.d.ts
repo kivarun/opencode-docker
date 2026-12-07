@@ -1376,3 +1376,80 @@ export interface UiPlanTasksViewer {
   dispose(): void;
 }
 export declare function createPlanTasksViewer(io: unknown): UiPlanTasksViewer;
+
+export interface UiReviewSectionState {
+  readonly runId: string;
+  readonly pin: number;
+  readonly identity: {
+    readonly records: readonly Record<string, unknown>[];
+    readonly cursor: number;
+    readonly nextAfter: number | null;
+    readonly loaded: boolean;
+  };
+  readonly error: null | Record<string, unknown>;
+  readonly staleCleared: boolean;
+  readonly target: null | Record<string, unknown>;
+}
+export interface UiReviewDerivedView {
+  readonly complete: boolean;
+  readonly error: null | Record<string, unknown>;
+  readonly staleCleared: boolean;
+  readonly agentOutputs: readonly Record<string, unknown>[];
+  readonly decisions: readonly Record<string, unknown>[];
+  readonly target: null | {
+    readonly executionIndex: number;
+    readonly outputId: string;
+    readonly status: string | null;
+    readonly failure: null | { readonly layer: string; readonly reason: string };
+    readonly byteCount: number | null;
+    readonly retainedBytes: number;
+    readonly truncated: boolean;
+    readonly digest: string | null;
+    readonly text: string | null;
+    readonly unavailable: boolean;
+  };
+}
+export declare const S7_AGENT_OUTPUT_CHUNK_LIMIT_DEFAULT: number;
+export declare const S7_BODY_RETAINED_BYTES_CAP: number;
+export declare function createReviewState(runId: string, pin: number): UiReviewSectionState;
+export declare function applyReviewIdentityPage(
+  state: UiReviewSectionState | null,
+  page: unknown,
+  requestedAfter: number,
+): UiReviewSectionState | null;
+export declare function verifyAcceptedOutputIdentityStream(records: readonly Record<string, unknown>[]): {
+  readonly agentOutputs: readonly Record<string, unknown>[];
+  readonly decisions: readonly Record<string, unknown>[];
+};
+export declare function parseAgentOutputDocument(document: unknown, expected: unknown): Record<string, unknown>;
+export declare function parseAgentOutputEndpointDocument(document: unknown, expected: unknown): Record<string, unknown>;
+export declare function agentOutputRequestPath(
+  runId: string,
+  executionIndex: number,
+  outputId: string,
+  offset: number,
+  limit: number,
+): string;
+export declare function requestAgentOutputJson(fetcher: unknown, path: string, init: unknown, expected: unknown): Promise<unknown>;
+export declare function createAgentOutputTransport(io: unknown): UiPlanTasksContentTransport;
+export declare function applyAgentOutputChunk(
+  state: UiReviewSectionState | null,
+  model: unknown,
+  requestedOffset: number,
+  requestedLimit: number,
+  requestReaderId: number,
+): UiReviewSectionState | null;
+export declare function deriveReviewView(state: unknown): UiReviewDerivedView;
+export interface UiReviewViewer {
+  inspectApplied(model: unknown): void;
+  openOutput(executionIndex: number, outputId: string): void;
+  loadMoreIdentity(): void;
+  loadMoreChunk(): void;
+  retryChunk(): void;
+  closeOutput(): void;
+  reload(): void;
+  reset(): void;
+  currentState(): UiReviewSectionState | null;
+  dispose(): void;
+}
+export declare function createReviewViewer(io: unknown): UiReviewViewer;

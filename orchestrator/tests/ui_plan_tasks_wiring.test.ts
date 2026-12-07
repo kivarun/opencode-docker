@@ -323,7 +323,7 @@ describe("plan/tasks S6 wiring: the pinned selection and ledger render", () => {
       await wait();
       const pinned = `/v1/runs/${RUN_A}/identity?after=0&revision=5&limit=100`;
       // one GET per identity consumer (lifecycle history + plan/tasks)
-      expect(wire.identityGets.filter((path) => path === pinned).length).toBe(2);
+      expect(wire.identityGets.filter((path) => path === pinned).length).toBe(3);
       expect(wire.posts).toEqual([]);
       expect(harness.planTasksStatus()).toBe("");
       expect(harness.planTasksMeta()).toContain(`revision 5`);
@@ -535,7 +535,7 @@ describe("plan/tasks S6 wiring: the plan surface and the reset discipline", () =
       await wait();
       // one initial pinned GET per identity consumer (lifecycle + S6)
       const pinned = `/v1/runs/${RUN_A}/identity?after=0&revision=5&limit=100`;
-      expect(wire.identityGets.filter((path) => path === pinned).length).toBe(2);
+      expect(wire.identityGets.filter((path) => path === pinned).length).toBe(3);
       expect(harness.planTasksStatus()).toContain("The ledger data was cleared");
       expect(harness.planTasksMeta()).toContain("cleared after a stale snapshot or a failed load");
       expect(harness.planTasksTaskRows()).toEqual([]);
@@ -545,8 +545,10 @@ describe("plan/tasks S6 wiring: the plan surface and the reset discipline", () =
       harness.click("pt-reload");
       await wait();
       await wait();
-      // the explicit reload re-issues the pinned GET for the pt stream only
-      expect(wire.identityGets.filter((path) => path === pinned).length).toBe(3);
+      // the explicit reload re-issues the pinned GET for the pt stream
+      // only (lifecycle history stays loaded; the S7 review stream is
+      // separately stale and is NOT restarted by this reload)
+      expect(wire.identityGets.filter((path) => path === pinned).length).toBe(4);
       expect(harness.planTasksStatus()).toContain("The ledger data was cleared");
       expect(wire.posts).toEqual([]);
     } finally {
@@ -565,7 +567,7 @@ describe("plan/tasks S6 wiring: the plan surface and the reset discipline", () =
       harness.clickRunInspect(1);
       await wait();
       await wait();
-      expect(wire.identityGets.filter((path) => path.includes(RUN_B) && path.endsWith("after=0&revision=3&limit=100")).length).toBe(2);
+      expect(wire.identityGets.filter((path) => path.includes(RUN_B) && path.endsWith("after=0&revision=3&limit=100")).length).toBe(3);
       // the pinned fixture identity renders both task revisions
       expect(harness.planTasksTaskRows().length).toBe(2);
       expect(harness.planTasksTaskPanelHidden()).toBe(true);

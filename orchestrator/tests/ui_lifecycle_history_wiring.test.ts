@@ -199,18 +199,17 @@ const pinnedGets = (probe: Probe) => ({
 });
 
 describe("ui lifecycle-history wiring: the real module under the fake DOM", () => {
-  test("w1. the applied inspect issues exactly the two pinned initial GETs", async () => {
+  test("w1. the applied inspect issues exactly the pinned initial GETs", async () => {
     const probe = makeProbe({ inspect: { revision: 24 } });
     const harness = await harnessOf(probe);
     harness.clickRunInspect(0);
     await Bun.sleep(5);
     const pins = pinnedGets(probe);
     // since S6 the plan/tasks slice is the second pinned identity
-    // consumer: both viewers issue their own identical initial GET
-    expect(pins.identity).toEqual([
-      `/v1/runs/${RUN}/identity?after=0&revision=24&limit=100`,
-      `/v1/runs/${RUN}/identity?after=0&revision=24&limit=100`,
-    ]);
+    // consumer and since S7 the review section is the third: all three
+    // viewers issue their own identical initial GET
+    const initial = `/v1/runs/${RUN}/identity?after=0&revision=24&limit=100`;
+    expect(pins.identity).toEqual([initial, initial, initial]);
     expect(pins.bindings).toEqual([`/v1/runs/${RUN}/execution-bindings?after=0&revision=24&limit=100`]);
     expect(harness.element("lifecycle-history-section").hidden).toBe(false);
     expect(lhStatus(harness)).toBe("Waiting for more stream pages.");
@@ -225,9 +224,10 @@ describe("ui lifecycle-history wiring: the real module under the fake DOM", () =
     probe.queue.identity = [identityPageFinal(24)];
     harness.element("lh-identity-load-more").click();
     await Bun.sleep(5);
-    // identity[0]/[1] are the two pinned initials (lifecycle history and
-    // the S6 plan/tasks consumer); the load-more continuation follows
-    expect(pinnedGets(probe).identity[2]).toBe(`/v1/runs/${RUN}/identity?after=${IDENTITY_RECORDS_A.length}&revision=24&limit=100`);
+    // identity[0]/[1]/[2] are the three pinned initials (lifecycle
+    // history, the S6 and the S7 consumers); the load-more continuation
+    // follows
+    expect(pinnedGets(probe).identity[3]).toBe(`/v1/runs/${RUN}/identity?after=${IDENTITY_RECORDS_A.length}&revision=24&limit=100`);
     expect(lhStatus(harness)).toBe("Streams complete.");
     const lines = lhSectionText(harness);
     expect(lines.some((line) => line.includes("Generation 1 — stage stage-1 (position 1, template development)"))).toBe(true);
@@ -264,8 +264,8 @@ describe("ui lifecycle-history wiring: the real module under the fake DOM", () =
     harness.clickRunInspect(0);
     await Bun.sleep(5);
     // the pinned terminal inspect issues the pinned identity GET per
-    // consumer (the history stream and the S6 plan/tasks ledger)
-    expect(probe.gets.filter((path) => path.endsWith("/identity?after=0&revision=24&limit=100"))).toHaveLength(2);
+    // consumer (the history stream, the S6 ledger and the S7 stream)
+    expect(probe.gets.filter((path) => path.endsWith("/identity?after=0&revision=24&limit=100"))).toHaveLength(3);
     expect(probe.gets.filter((path) => path.includes("/execution-bindings?after=0"))).toHaveLength(1);
     const lines = lhSectionText(harness);
     expect(lines.some((line) => line.includes("Wait 1 at transition 2 — stage_iteration_limit_exhausted"))).toBe(true);
@@ -288,11 +288,11 @@ describe("ui lifecycle-history wiring: the real module under the fake DOM", () =
     await Bun.sleep(5);
     harness.click("inspect-selected");
     await Bun.sleep(5);
-    // both identity consumers restart under the new pin; the single
+    // the identity consumers restart under the new pin; the single
     // bindings stream restarts into the same entry (order across the
-    // two transports is not pinned by the fixture)
+    // transports is not pinned by the fixture)
     const pinnedRestarts = probe.gets.filter((path) => path.endsWith("/identity?after=0&revision=25&limit=100"));
-    expect(pinnedRestarts).toHaveLength(2);
+    expect(pinnedRestarts).toHaveLength(3);
     expect(probe.gets.filter((path) => path.endsWith("/execution-bindings?after=0&revision=25&limit=100"))).toHaveLength(1);
     expect(probe.posts).toEqual([]);
   });
@@ -345,9 +345,11 @@ describe("ui lifecycle-history wiring: the real module under the fake DOM", () =
     const harness = await harnessOf(probe);
     harness.clickRunInspect(0);
     await Bun.sleep(10);
-    // every stale answer clears the semantic view and restarts both
-    // streams from the same pin, so two stale answers cost three calls
-    expect(identityCalls).toBe(3); // two stale answers, then the page
+    // every stale answer clears the semantic view; the probe answers
+    // stale for the first two calls, serves the page from the third on,
+    // and one cleared consumer re-issues through the applied-inspect
+    // path in this fixture
+    expect(identityCalls).toBe(4);
     // page A alone leaves more identity records available
     expect(lhStatus(harness)).toBe("Waiting for more stream pages.");
     expect(probe.posts).toEqual([]);

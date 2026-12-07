@@ -239,6 +239,21 @@ export interface UiHarness {
   planTasksButtonState(id: string): { hidden: boolean; disabled: boolean };
   planTasksOpenTaskRow(index: number): void;
   planTasksOpenPlanRow(index: number): void;
+  /** The S7 review-section accessors (the identity-derived rows, the
+   * accepted-output panel and the relocated D1 table). */
+  reviewSectionHidden(): boolean;
+  reviewStatus(): string;
+  reviewMeta(): string;
+  outputRows(): string[];
+  reviewOutputRows(): string[];
+  reviewDecisionRows(): string[];
+  reviewOutputPanelHidden(): boolean;
+  reviewOutputTitle(): string;
+  reviewOutputStatusText(): string;
+  reviewOutputMeta(): string;
+  reviewOutputBodyText(): string;
+  reviewButtonState(id: string): { hidden: boolean; disabled: boolean };
+  reviewOpenOutputRow(index: number): void;
   readonly clock: UiHarnessClock | null;
   /** Clicks the Inspect button of the run row at `index` in the runs table. */
   clickRunInspect(index: number): void;
@@ -368,6 +383,25 @@ const UI_ELEMENT_IDS = [
   "pt-plan-content",
   "pt-plan-load-more",
   "pt-plan-retry",
+  "review-section",
+  "review-heading",
+  "review-status",
+  "review-meta",
+  "review-identity-load-more",
+  "review-reload",
+  "review-outputs-table",
+  "review-outputs-body",
+  "review-decisions-table",
+  "review-decisions-body",
+  "review-output-panel",
+  "review-output-title",
+  "review-output-status",
+  "review-output-meta",
+  "review-output-body",
+  "review-output-load-more",
+  "review-output-retry",
+  "review-output-close",
+  "review-secrets-note",
 ] as const;
 
 export interface UiHarnessOptions {
@@ -631,11 +665,46 @@ export async function createUiHarness(options: UiHarnessOptions): Promise<UiHarn
     planTasksOpenPlanRow: (index: number): void => {
       const row = harness.element("pt-plan-ledger").children[index];
       if (row === undefined) {
-        throw new Error(`harness plan ledger row missing: ${index}`);
+        throw new Error("harness plan ledger row missing: ${index}");
       }
       const button = row.querySelectorAll("button").find((node) => node.textContent === "Open");
       if (button === undefined) {
         throw new Error("harness plan open button missing");
+      }
+      button.click();
+    },
+    reviewSectionHidden: () => harness.element("review-section").hidden,
+    reviewStatus: () => harness.element("review-status").textContent,
+    reviewMeta: () => harness.element("review-meta").textContent,
+    outputRows: () =>
+      harness.element("outputs-body").children.map((row) =>
+        row.children.map((cell) => cell.textContent).join("|"),
+      ),
+    reviewOutputRows: () =>
+      harness.element("review-outputs-body").children.map((row) =>
+        row.tagName === "P" ? row.textContent : row.children.map((cell) => cell.textContent).join("|"),
+      ),
+    reviewDecisionRows: () =>
+      harness.element("review-decisions-body").children.map((row) =>
+        row.children.map((cell) => cell.textContent).join("|"),
+      ),
+    reviewOutputPanelHidden: () => harness.element("review-output-panel").hidden,
+    reviewOutputTitle: () => harness.element("review-output-title").textContent,
+    reviewOutputStatusText: () => harness.element("review-output-status").textContent,
+    reviewOutputMeta: () => harness.element("review-output-meta").textContent,
+    reviewOutputBodyText: () => harness.element("review-output-body").textContent,
+    reviewButtonState: (id: string) => {
+      const button = harness.element(id);
+      return { hidden: button.hidden, disabled: button.disabled };
+    },
+    reviewOpenOutputRow: (index: number): void => {
+      const row = harness.element("review-outputs-body").children[index];
+      if (row === undefined) {
+        throw new Error(`harness review output row missing: ${index}`);
+      }
+      const button = row.querySelectorAll("button").find((node) => node.textContent === "Open");
+      if (button === undefined) {
+        throw new Error("harness review output open button missing");
       }
       button.click();
     },
