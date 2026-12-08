@@ -95,7 +95,7 @@ General task scheduling and arbitrary stage DAG execution are later work.
 | 3 | Hard read-only reviewer | Complete (9863be3 + a37fe9f + 1fb634c; CI 42621186802; live UAT 2026-11-09) |
 | 4 | Separate development pipeline bundle | Complete (3c7caa1; CI 42831456815 — build evidence; bundle contract proven by the permanent suite, no live UAT required) |
 | 5 | Real dogfood UAT with revision and Apply | Incomplete with attempts |
-| 6 | UI model and implementation based on UAT evidence | In progress — IA accepted; prerequisites P-3 (afe57ca; CI 43466470183), P-1 (abf95e5; CI 43903686912) and P-2 (9b08980 + corrective 00422ee; CI 44103077865 / 44113220025) landed and Complete; UI slices S1–S3 Complete (see their records below) and S4 Complete (7f79b43 → 451e63b → 47adeb50; CI 45370189214 / 45376514804 / 45397965027); the S5 prerequisite S5-P0 is landed and Complete (d0a9e4c + b0d1abe; CI 45603562120 / 45638353441 — see its record below); UI slice S5 is landed at f4f4918 (CI 45665448794) pending its completion record; UI slice S6 — the read-only plan-and-tasks slice — is landed and Complete (9760b14 → 03bf57b → f107e02; CI 45874583269 / 45970265843 / 45986117926 — see its record below); UI slices S7–S8 not started |
+| 6 | UI model and implementation based on UAT evidence | In progress — IA accepted; prerequisites P-3 (afe57ca; CI 43466470183), P-1 (abf95e5; CI 43903686912) and P-2 (9b08980 + corrective 00422ee; CI 44103077865 / 44113220025) landed and Complete; UI slices S1–S3 Complete (see their records below) and S4 Complete (7f79b43 → 451e63b → 47adeb50; CI 45370189214 / 45376514804 / 45397965027); the S5 prerequisite S5-P0 is landed and Complete (d0a9e4c + b0d1abe; CI 45603562120 / 45638353441 — see its record below); UI slice S5 is landed at f4f4918 (CI 45665448794) pending its completion record; UI slice S6 — the read-only plan-and-tasks slice — is landed and Complete (9760b14 → 03bf57b → f107e02; CI 45874583269 / 45970265843 / 45986117926 — see its record below); UI slice S7 — the read-only review slice — is landed and Complete (67a2567 → 11521ab; CI 47835439096 / 48034861386 — see its record below); UI slice S8 not started |
 
 Drift-control record (2026-11-12): the plan contains no formal Complete-gate
 for an increment's successor. Per explicit operator decision, Increment 6 is
@@ -614,6 +614,105 @@ environmental gate, not an S6 regression. The 130-name fail set common to
 both candidates remains the Apply environmental battery (117 + 10 + 3;
 `security.selinux` xattr refusal). No further UI
 changed; S7–S8 untouched and not started.
+
+### S7 Complete: read-only review slice (2026-12-08)
+
+The S7 slice (the `Review` tab: the third pinned identity consumer with the
+accepted-output/decision projection, the streaming agent-output viewer and
+the relocation of the run-outputs table into the review section) is landed
+and **Complete** after a one-delivery-plus-corrective review chain whose
+production verdict is GO at
+`11521ab3fc7dbf35cf2a5dc58aed246991537b15` (parent chain `0fe6a62`
+→ base `f107e02aeff0c86da127f94d61ad5909a24bb079`).
+
+Landing chain and CI (each run success on the exact SHA):
+
+- `67a256741b5719f2b2ef3712059f0f6a540d6afe` (CI 47835439096) — the S7
+  slice: `createReviewState`/`applyReviewIdentityPage` (revision-pinned
+  `nextAfter` continuation), `verifyAcceptedOutputIdentityStream`
+  (agent-output ↔ execution joins plus `decision_active_constraint`/
+  `decision_violated_relation` children per decision variant),
+  `deriveReviewView` (rows only for a complete stream), the agent-output
+  client/transport/merge (`requestAgentOutputJson`, the S7 single-flight
+  transport over the shared stream factory, the first-chunk binding triple,
+  envelope immutability, streaming UTF-8 decode, `decode_failed`, the
+  262144-byte retained cap with the declared tail, `retention_cap`),
+  `createReviewViewer`, the `#outputs-table` relocation and the constants
+  (`S7_AGENT_OUTPUT_CHUNK_LIMIT_DEFAULT` 65536,
+  `S7_BODY_RETAINED_BYTES_CAP` 262144). Four new batteries: `ui_review`
+  (model), `ui_review_absence`, `ui_review_wiring` (fake-DOM) and
+  `control_plane_ui_review` (real HTTP service + CLI subprocess + real
+  reducer/sink/store over an 66-fixture decision/generation flow).
+- `11521ab3fc7dbf35cf2a5dc58aed246991537b15` (CI 48034861386) — the
+  corrective from the round-1 review verdict (four implementation
+  blockers, all fixed and pinned): the full
+  `page.revision === pin && page.after === requestedAfter &&
+  requestedAfter === cursor` binding in `applyReviewIdentityPage` — and,
+  as the same defect class, in the S5 shared stream core
+  `acceptStreamPage` and the S6 ledger merge `applyPlanTasksIdentityPage`
+  — each with terminal and non-terminal foreign-after pins; the retry pin
+  rebuilt on a real split-multibyte vector (`"abc" + 0xc3 + 0xa9 +
+  " body"`: the lead byte pending across the transport failure, one
+  authoritative retry of the same offset, no U+FFFD, no loss, no
+  duplication); the S7 URL builder bounding the request limit at 65536
+  (65537 fail-closed `invalid_cursor`) instead of the retained cap; the
+  exact three-member `{identityTransport, agentOutputTransport, onState}`
+  IO contract (extra `appliedRunModelAccessor` refused); the honest
+  `"stale_page"` source pin raised 9 → 12 across the three merge
+  families.
+
+Honest process records:
+
+- The test materialization is a **retrospective red-on-base replay**, not
+  a red-before run: production edits began before the four S7 test files
+  were copied into a clean `f107e02` worktree. The red-first workflow is
+  not proven for this increment (disclosed in the delivery reports).
+- The r1 report's phrase "payload bytes never in the envelope" was
+  corrected: the identity metadata stream carries no payload bytes; bytes
+  appear only in the explicitly requested content document in
+  `data_base64`.
+- Evidence close-out rounds: the r3 package added the **full primary
+  base log** (the r2 base logs had been discarded by capture filters, a
+  fresh full base run re-derived them), the real timing-stripped sorted
+  fail lists, and removed a false reference to a base tail inside
+  `red-before.log`; the final wording fix records the runner identity
+  exactly as the logs state it — `bun test v1.4.4 (38afee6c8) 2x
+  PARALLEL` — and the two-run provenance: two separate clean worktrees
+  both at content base `f107e02` (a fresh base run in its own worktree;
+  the candidate run preserved byte-identically from round 2 with
+  `git checkout 11521ab -- orchestrator` over its own worktree, not
+  re-executed).
+
+Official full-suite A/B (primary logs inside the accepted evidence tar):
+
+- base `f107e02`: 4618 pass / 130 fail / 84172 expect() / 4748 tests
+  across 172 files (486.39 s).
+- candidate `11521ab` (content checked out over a separate clean
+  `f107e02` worktree): 4681 pass / 130 fail / 87084 expect() / 4811 tests
+  across 176 files (485.13 s).
+- Failure-name sets: identical stripped sorted sets, 130 = 130, diff
+  empty, `smoke.test.ts` absent from both runs; `candidate − base` =
+  +63 tests / −0 failures (the four S7 batteries plus the three
+  corrective pins), `base − candidate` empty. The 130-name set is the
+  known environmental Apply/projection battery (114 "apply" names plus
+  the cooperative-lock/metadata-probe/payload-sealing projections; the
+  `security.selinux` xattr class). A base expect() drift of ±2 between
+  base runs (84170 → 84172) at identical pass/fail/test counts is
+  recorded as environmental run-to-run variance.
+
+Evidence (accepted close-out):
+
+- Delivery report (authoritative, embedded in the tar and shipped
+  separately): `/exchange/outbox/increment-6-s7-delivery-report-r3.md`,
+  SHA-256 `c0117d43e87e64ac69f1fb04119d3d99681c225adc8115981fcff30335f535ec`.
+- Evidence archive: `/exchange/outbox/increment-6-s7-evidence-r3.tar.gz`,
+  SHA-256 `b1cdc192d1e3aa6e215d64ab9c5da00c5782fc154a444b7744d668fc3ab248dc`
+  (manifest 8/8 OK; both full logs, both verbatim and stripped fail
+  lists derivable from the packaged logs, the red-on-base replay record).
+
+Out of scope (unchanged): UI slice S8, any Apply/write-path work, content
+redaction, final-workspace durable sealing, streaming downloads, and any
+HTTP schema or orchestrator CLI change.
 
 ### Prerequisite P-3 landed: durable-identity projection (2026-11-13)
 
