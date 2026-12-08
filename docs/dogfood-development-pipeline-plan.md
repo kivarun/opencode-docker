@@ -622,8 +622,9 @@ accepted-output/decision projection, the streaming agent-output viewer and
 the relocation of the run-outputs table into the review section) is landed
 and **Complete** after a one-delivery-plus-corrective review chain whose
 production verdict is GO at
-`11521ab3fc7dbf35cf2a5dc58aed246991537b15` (parent chain `0fe6a62`
-→ base `f107e02aeff0c86da127f94d61ad5909a24bb079`).
+`11521ab3fc7dbf35cf2a5dc58aed246991537b15` (delivery parent
+`0fe6a62`; controlled A/B base
+`f107e02aeff0c86da127f94d61ad5909a24bb079`, which precedes `0fe6a62`).
 
 Landing chain and CI (each run success on the exact SHA):
 
@@ -642,7 +643,7 @@ Landing chain and CI (each run success on the exact SHA):
   `S7_BODY_RETAINED_BYTES_CAP` 262144). Four new batteries: `ui_review`
   (model), `ui_review_absence`, `ui_review_wiring` (fake-DOM) and
   `control_plane_ui_review` (real HTTP service + CLI subprocess + real
-  reducer/sink/store over an 66-fixture decision/generation flow).
+  reducer/sink/store over a 66-fixture decision/generation flow).
 - `11521ab3fc7dbf35cf2a5dc58aed246991537b15` (CI 48034861386) — the
   corrective from the round-1 review verdict (four implementation
   blockers, all fixed and pinned): the full
