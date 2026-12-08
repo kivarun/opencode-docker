@@ -222,6 +222,10 @@ export interface UiHarness {
   applyConfirmationVisible(): boolean;
   /** The hidden/disabled state of one apply action button. */
   applyButtonState(id: string): { hidden: boolean; disabled: boolean };
+  /** The S8 capability card line text (empty when cleared). */
+  applyCapabilityText(): string;
+  /** Whether the S8 capability card line is rendered (not hidden). */
+  applyCapabilityRendered(): boolean;
   planTasksStatus(): string;
   planTasksMeta(): string;
   planTasksTaskTitle(): string;
@@ -334,6 +338,7 @@ const UI_ELEMENT_IDS = [
   "content-review-reload-changes",
   "content-review-close",
   "project-apply-section",
+  "project-apply-capability",
   "project-apply-status",
   "project-apply-record",
   "project-apply-meta",
@@ -611,6 +616,8 @@ export async function createUiHarness(options: UiHarnessOptions): Promise<UiHarn
       const button = harness.element(id);
       return { hidden: button.hidden, disabled: button.disabled };
     },
+    applyCapabilityText: () => harness.element("project-apply-capability").textContent,
+    applyCapabilityRendered: () => !harness.element("project-apply-capability").hidden,
     /** The `Task|Rev|Digest|Open` rows of the task ledger table (the
      * action cell projects its button text like the real DOM; a
      * non-row partial note projects its full text). */

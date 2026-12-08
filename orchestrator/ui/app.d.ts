@@ -202,6 +202,9 @@ export declare function createMutationGate(): UiMutationGate;
 
 export interface UiGenerationGuard {
   next(): number;
+  /** The current generation without consuming one (the Load more
+   * staleness check). */
+  current(): number;
   isCurrent(generation: number): boolean;
 }
 

@@ -12,6 +12,7 @@ import { APPLY_RECORD_STORAGE_PREFIX } from "../ui/app.js";
 import {
   createUiHarness,
   jsonResponse,
+  projectsDocument,
   runDocument,
   runsPageDocument,
 } from "./ui_dom_harness.ts";
@@ -105,6 +106,16 @@ interface ApplyPlan {
   /** When true the apply POST throws after being recorded. */
   readonly lostPost?: boolean;
   readonly projectsApply?: boolean;
+  /** The sequential `/v1/projects` discovery documents (a parser-failing
+   * document keeps the previously applied model — the shipped
+   * loadProjects failure semantics the card must honor). */
+  readonly projectsDocuments?: Array<Record<string, unknown>>;
+  /** The sequential `/v1/runs` documents (Refresh consumes [0], Load
+   * more [1]; a parser-failing document keeps the previous runs model). */
+  readonly runsDocuments?: Array<Record<string, unknown>>;
+  /** When set, the inspect GET of that run id returns an error document
+   * (the failed-inspect selection window). */
+  readonly inspectFailRun?: string;
   readonly runStatus?: string;
   /** When set, a POST marked `hold: true` waits on this gate. */
   readonly postGate?: { readonly promise: Promise<void> };
@@ -119,6 +130,8 @@ function makeFetch(plan: ApplyPlan = {}) {
   const changesSeq = { index: 0 };
   const applyPostSeq = { index: 0 };
   const applyGetSeq = { index: 0 };
+  const projectsSeq = { index: 0 };
+  const runsSeq = { index: 0 };
   const postGate = plan.postGate ?? null;
   const capability = plan.projectsApply ?? false;
   const fetchImpl = async (path: string, init?: RequestInit): Promise<Response> => {
@@ -152,14 +165,26 @@ function makeFetch(plan: ApplyPlan = {}) {
       });
     }
     if (path === "/v1/projects") {
-      return jsonResponse({
-        schema_version: 2,
-        kind: "projects",
-        projects: [{ id: "project-a", input_roots: [{ id: "tasks" }], project_apply: capability }],
-      });
+      const projects = plan.projectsDocuments;
+      const current =
+        projects === undefined
+          ? {
+              schema_version: 2,
+              kind: "projects",
+              projects: [{ id: "project-a", input_roots: [{ id: "tasks" }], project_apply: capability }],
+            }
+          : projects[projectsSeq.index] ?? projects[projects.length - 1];
+      projectsSeq.index += 1;
+      return jsonResponse(current ?? { schema_version: 1, kind: "error", layer: "registry", reason: "invalid_registry" });
     }
     if (path === "/v1/runs" || path.startsWith("/v1/runs?")) {
-      return jsonResponse(runsPageDocument(["run-a", "run-b"]));
+      const runs = plan.runsDocuments;
+      const current =
+        runs === undefined
+          ? runsPageDocument(["run-a", "run-b"])
+          : runs[runsSeq.index] ?? runs[runs.length - 1];
+      runsSeq.index += 1;
+      return jsonResponse(current ?? { schema_version: 1, kind: "error", layer: "registry", reason: "invalid_registry" });
     }
     if (path.includes("/project-applies/")) {
       applyGets.push(path);
@@ -184,6 +209,10 @@ function makeFetch(plan: ApplyPlan = {}) {
     }
     const match = /^\/v1\/runs\/(run-[ab])$/.exec(path);
     if (match !== null) {
+      if (plan.inspectFailRun !== undefined && match[1] === plan.inspectFailRun) {
+        inspectGets.push(path);
+        return jsonResponse({ schema_version: 1, kind: "error", layer: "request", reason: "internal_error" });
+      }
       inspectGets.push(path);
       return jsonResponse(runDocument(match[1] ?? "run-a", 12, plan.runStatus ?? "succeeded", { kind: "succeeded", terminalStateId: "done" }));
     }
@@ -565,6 +594,253 @@ describe("project apply wiring: recovery on load and selection changes", () => {
     expect(storage.has(`${APPLY_RECORD_STORAGE_PREFIX}run-a`)).toBe(true);
     expect(harness.applyStatus()).not.toContain("applying");
     void wire;
+    harness.dispose();
+  });
+});
+
+describe("project apply wiring: the S8 capability card", () => {
+  test("capability false renders the generic unavailable card with zero apply traffic", async () => {
+    const { harness, wire } = await bootWith({});
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Unavailable in effective configuration");
+    expect(harness.applyCapabilityRendered()).toBe(true);
+    expect(wire.applyPosts).toHaveLength(0);
+    expect(wire.applyGets).toHaveLength(0);
+    harness.dispose();
+  });
+
+  test("capability true renders the available card", async () => {
+    const { harness, wire } = await bootWith({ projectsApply: true });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    expect(harness.applyCapabilityRendered()).toBe(true);
+    expect(wire.applyPosts).toHaveLength(0);
+    harness.dispose();
+  });
+
+  test("a run whose project is not available keeps the card hidden", async () => {
+    const { harness } = await bootWith({
+      projectsApply: true,
+      runsDocuments: [runsPageDocument(["run-a", "run-b"], "project-a", false)],
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityRendered()).toBe(false);
+    expect(harness.applyCapabilityText()).toBe("");
+    harness.dispose();
+  });
+
+  test("a run bound to a project outside discovery keeps the card hidden", async () => {
+    const { harness } = await bootWith({
+      projectsApply: true,
+      runsDocuments: [runsPageDocument(["run-a", "run-b"], "project-z", true)],
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityRendered()).toBe(false);
+    expect(harness.applyCapabilityText()).toBe("");
+    harness.dispose();
+  });
+
+  test("a failed first discovery load keeps the card hidden", async () => {
+    const { harness, wire } = await bootWith({
+      projectsDocuments: [{ schema_version: 1, kind: "error", layer: "registry", reason: "invalid_registry" }],
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityRendered()).toBe(false);
+    expect(harness.applyCapabilityText()).toBe("");
+    expect(wire.applyGets).toHaveLength(0);
+    harness.dispose();
+  });
+
+  test("a failed discovery refresh retains the last applied model's claim", async () => {
+    const { harness } = await bootWith({
+      projectsDocuments: [
+        projectsDocument(true),
+        { schema_version: 1, kind: "error", layer: "registry", reason: "invalid_registry" },
+      ],
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    harness.click("refresh-projects");
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.dispose();
+  });
+
+  test("a discovery flip to project_apply false updates the claim through loadProjects", async () => {
+    const { harness } = await bootWith({
+      projectsDocuments: [projectsDocument(true), projectsDocument(false)],
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.click("refresh-projects");
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Unavailable in effective configuration");
+    harness.dispose();
+  });
+
+  test("a runs refresh that flips project_available false clears the claim after a Refresh", async () => {
+    const { harness } = await bootWith({
+      projectsApply: true,
+      runsDocuments: [runsPageDocument(["run-a", "run-b"], "project-a", true), runsPageDocument(["run-a", "run-b"], "project-a", false)],
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.click("refresh-runs");
+    await wait();
+    expect(harness.applyCapabilityRendered()).toBe(false);
+    expect(harness.applyCapabilityText()).toBe("");
+    harness.dispose();
+  });
+
+  test("a load-more publish keeps the published claim unchanged and the card stable", async () => {
+    const { harness } = await bootWith({
+      projectsApply: true,
+      runsDocuments: [
+        { ...runsPageDocument(["run-a"]), next_after: "run-b" },
+        { ...runsPageDocument(["run-a", "run-b"], "project-a", true) },
+      ],
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.click("load-more");
+    await wait();
+    // The load-more path exercises the same shared renderRuns publish:
+    // an unchanged authority keeps the published claim exactly as it
+    // was (no flicker to hidden and back).
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    expect(harness.applyCapabilityRendered()).toBe(true);
+    harness.dispose();
+  });
+
+  test("a load-more re-delivery of a flipped duplicate keeps the shipped first-match authority", async () => {
+    const { harness } = await bootWith({
+      projectsApply: true,
+      runsDocuments: [
+        { ...runsPageDocument(["run-a"]), next_after: "run-b" },
+        { schema_version: 1, kind: "runs", runs: [ { run_id: "run-a", project_id: "project-a", project_available: false }, { run_id: "run-b", project_id: "project-a", project_available: true } ], next_after: null },
+      ],
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.click("load-more");
+    await wait();
+    // The shipped runs model accumulates pages and `authorityFor`
+    // resolves the first matching entry; a flipped duplicate in a later
+    // page therefore does not retire the claim. S8 changes no shipped
+    // runs semantics: the card renders exactly what the applied model
+    // resolves (this pin documents the reachable load-more contract;
+    // the retire pin is the Refresh flip above).
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    expect(harness.applyCapabilityRendered()).toBe(true);
+    harness.dispose();
+  });
+
+  test("inspecting a run newly published by load-more with a flipped entry renders no claim", async () => {
+    const { harness } = await bootWith({
+      projectsApply: true,
+      runsDocuments: [
+        { ...runsPageDocument(["run-a"]), next_after: "run-b" },
+        { schema_version: 1, kind: "runs", runs: [ { run_id: "run-b", project_id: "project-a", project_available: false } ], next_after: null },
+      ],
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.click("load-more");
+    await wait();
+    // run-b is a NEW runs entry published by the load-more path; its
+    // own unavailable flag is authoritative from publication on:
+    // inspecting it renders no claim.
+    // (the rows after load-more are run-a then run-b; index 1 is run-b)
+    harness.clickRunInspect(1);
+    await wait();
+    expect(harness.applyCapabilityRendered()).toBe(false);
+    expect(harness.applyCapabilityText()).toBe("");
+    harness.dispose();
+  });
+
+  test("a runs refresh with unchanged authority renders the stable claim", async () => {
+    const { harness } = await bootWith({
+      projectsApply: true,
+      runsDocuments: [runsPageDocument(["run-a", "run-b"])],
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.click("refresh-runs");
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    expect(harness.applyCapabilityRendered()).toBe(true);
+    harness.dispose();
+  });
+
+  test("a stored recovery record still issues the recovery GET with the card unavailable", async () => {
+    const storage = new Map<string, string>([
+      [`${APPLY_RECORD_STORAGE_PREFIX}run-a`, JSON.stringify({ schema_version: 1, run_id: "run-a", apply_id: OBS, observation: OBS })],
+    ]);
+    const { harness, wire } = await bootWith(
+      {
+        changes: [changesPage({ entries: [pendingEntry("a.txt")] })],
+        gets: [operationDocument("applying", { completed_step_count: 1 })],
+      },
+      storage,
+    );
+    await selectTerminalRun(harness);
+    await wait();
+    expect(wire.applyGets).toHaveLength(1);
+    expect(harness.applyCapabilityText()).toBe("Unavailable in effective configuration");
+    expect(harness.applyMeta()).toContain("steps");
+    harness.dispose();
+  });
+
+  test("selecting another run clears the published card immediately", async () => {
+    const { harness } = await bootWith({ projectsApply: true });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.clickRunInspect(1);
+    // the synchronous selection window: no wait, no inspect response yet
+    expect(harness.applyCapabilityRendered()).toBe(false);
+    expect(harness.applyCapabilityText()).toBe("");
+    // settle the new selection's inspect before dispose (the pin above
+    // is asserted synchronously; the applied response re-renders the
+    // new run's own card and is covered by the next test)
+    await wait();
+    harness.dispose();
+  });
+
+  test("a failed inspect of the new run keeps the previous claim cleared", async () => {
+    const { harness } = await bootWith({ projectsApply: true, inspectFailRun: "run-b" });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.clickRunInspect(1);
+    await wait();
+    expect(harness.applyCapabilityRendered()).toBe(false);
+    expect(harness.applyCapabilityText()).toBe("");
+    harness.dispose();
+  });
+
+  test("the applied inspect of the newly selected run renders that run's card", async () => {
+    const { harness } = await bootWith({
+      projectsApply: true,
+      runsDocuments: [{ ...runsPageDocument(["run-a", "run-b"]), next_after: null }],
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    harness.clickRunInspect(1);
+    await wait();
+    expect(harness.applyCapabilityRendered()).toBe(true);
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
     harness.dispose();
   });
 });

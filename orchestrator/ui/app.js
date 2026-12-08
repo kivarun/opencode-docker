@@ -1768,6 +1768,14 @@ export function createGenerationGuard() {
       current += 1;
       return current;
     },
+    // The current generation without consuming one: `loadMoreRuns`
+    // checks staleness at its completion against the generation that
+    // was current when the request was issued (a defect fix — the
+    // exported shape had no `current` and every Load more click
+    // crashed with a TypeError before any page could publish).
+    current() {
+      return current;
+    },
     isCurrent(generation) {
       return generation === current;
     },
@@ -9383,6 +9391,11 @@ function renderProjects(model) {
 
 function renderRuns(state) {
   runsState = state;
+  // The runs publish is one authority change of the apply panel's
+  // capability card too (a `project_available` flip must retire a
+  // published claim on both publish paths — Refresh and Load more);
+  // `renderProjectApplyIfSelected` early-returns without a viewer.
+  renderProjectApplyIfSelected();
   // the runs discovery publish is one exact invalidation point of an
   // open revise-task confirmation (normalized authority compared by
   // content, including the projectAvailable flip)
@@ -10226,6 +10239,10 @@ function inspectRun(runId) {
   // selecting another run destroys any open confirmation before the
   // GET response arrives (the state destroy, never only a DOM removal)
   destroyCurrentConfirmation();
+  // the same synchronous selection window retires the previous run's
+  // capability card: the binding gate of the renderer clears a card
+  // whose state.runId no longer matches the selected run
+  renderProjectApplyIfSelected();
   applySchedulerEffect(scheduler.takeOverInspect(runId));
   document.getElementById("detail-run-id").textContent = `Run ${runId}`;
   document.getElementById("inspect-selected").hidden = false;
@@ -12427,6 +12444,13 @@ const PROJECT_APPLY_STATE_LABELS = {
   unavailable: "",
 };
 
+/** The label texts of the S8 capability card. The card renders only the
+ * effective `project_apply` flag (the discovery document discloses
+ * nothing else); `none` clears and hides the card instead of showing
+ * any capability text. */
+const APPLY_CAPABILITY_AVAILABLE_TEXT = "Available in effective configuration";
+const APPLY_CAPABILITY_UNAVAILABLE_TEXT = "Unavailable in effective configuration";
+
 /** The thin DOM adapter of the apply panel: every value renders
  * through `createElement`/`textContent`, the confirmation panel is an
  * inline block (never `confirm()`), and the Review press never POSTs. */
@@ -12446,7 +12470,28 @@ function renderProjectApply(state) {
   const retry = document.getElementById("project-apply-retry");
   const check = document.getElementById("project-apply-check");
   const continueButton = document.getElementById("project-apply-continue");
+  const capabilityCard = document.getElementById("project-apply-capability");
   section.hidden = false;
+  // The S8 capability card: the effective `project_apply` flag of the
+  // selected run's bound project through the one shared tri-state
+  // owner of the rail chip. A state of another run (or no selected
+  // run — the selection-transition window) renders nothing of the
+  // card: cleared and hidden, never a stale claim.
+  if (selectedRunId !== null && state.runId === selectedRunId) {
+    const authority = authorityFor(state.runId);
+    const capability = deriveRunRailCapability(authority.projectsModel, authority.runEntry);
+    if (capability.state === "none") {
+      capabilityCard.hidden = true;
+      capabilityCard.textContent = "";
+    } else {
+      capabilityCard.hidden = false;
+      capabilityCard.textContent =
+        capability.state === "available" ? APPLY_CAPABILITY_AVAILABLE_TEXT : APPLY_CAPABILITY_UNAVAILABLE_TEXT;
+    }
+  } else {
+    capabilityCard.hidden = true;
+    capabilityCard.textContent = "";
+  }
   const changesState = projectChangesViewer === null ? null : projectChangesViewer.currentState();
   const eligibility = projectApplyEligibility({
     terminalStatus: lastInspectedStatus,
