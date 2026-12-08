@@ -19,6 +19,7 @@ import {
   applyReviewIdentityPage,
   createAgentOutputTransport,
   createReviewState,
+  createReviewViewer,
   deriveReviewView,
   parseAgentOutputDocument,
   parseAgentOutputEndpointDocument,
@@ -245,6 +246,10 @@ describe("ui review model: the URL builder and the transport pass-through", () =
     expect(contractReason(() => agentOutputRequestPath(RUN, 2, "report", -1, 100))).toBe("invalid_cursor");
     expect(contractReason(() => agentOutputRequestPath(RUN, 2, "report", 0, 0))).toBe("invalid_cursor");
     expect(contractReason(() => agentOutputRequestPath(RUN, 2, "report", 0, S7_BODY_RETAINED_BYTES_CAP + 1))).toBe("invalid_cursor");
+    // the S7 request bound is the chunk limit (min(65536, remaining)),
+    // not the retained cap: 65536 stays valid, 65537 is fail-closed
+    expect(agentOutputRequestPath(RUN, 2, "report", 0, S7_AGENT_OUTPUT_CHUNK_LIMIT_DEFAULT)).toBe(`/v1/runs/${RUN}/agent-outputs/2/report?offset=0&limit=65536`);
+    expect(contractReason(() => agentOutputRequestPath(RUN, 2, "report", 0, S7_AGENT_OUTPUT_CHUNK_LIMIT_DEFAULT + 1))).toBe("invalid_cursor");
   });
 
   test("the transport is a pass-through of the shared stream factory", sourcePin);
@@ -267,6 +272,11 @@ describe("ui review model: the third pinned identity consumer", () => {
     expect(contractReason(() => applyReviewIdentityPage(state, clone({ ...reviewPage, revision: 25 }), 0))).toBe("stale_page");
     expect(contractReason(() => applyReviewIdentityPage(state, clone(reviewPage), 3))).toBe("stale_page");
     expect(contractReason(() => applyReviewIdentityPage(state, clone({ ...reviewPage, kind: "events" }), 0))).toBe("invalid_state");
+    // the page must carry exactly the requested after: a foreign
+    // page.after is a stale page for both a terminal (nextAfter null)
+    // and a non-terminal continuation shape
+    expect(contractReason(() => applyReviewIdentityPage(state, clone({ ...reviewPage, after: 5 }), 0))).toBe("stale_page");
+    expect(contractReason(() => applyReviewIdentityPage(state, clone({ ...reviewPage, records: REVIEW_RECORDS.slice(0, 4), nextAfter: 3, after: 2 }), 0))).toBe("stale_page");
   });
 
   test("a completing page runs the coherent pass; an incoherent stream is a typed failure", () => {
@@ -507,6 +517,23 @@ function sourcePin() {
   expect(appSource.split("return createStreamTransport(").length - 1).toBe(5);
   expect(appSource.split("new AbortController(").length - 1).toBe(6);
 }
+
+describe("ui review model: the exact three-member viewer IO contract", () => {
+  test("createReviewViewer accepts exactly identityTransport, agentOutputTransport and onState", () => {
+    const baseIo = () => ({
+      identityTransport: { fetchIdentity: async () => null },
+      agentOutputTransport: { fetchAgentOutput: async () => null },
+      onState: () => {},
+    });
+    expect(() => createReviewViewer(baseIo() as unknown as Record<string, unknown>)).not.toThrow();
+    // a hypothetical D1 accessor as an extra own key is rejected
+    const extra = baseIo() as Record<string, unknown>;
+    extra["appliedRunModelAccessor"] = () => ({ kind: "run" });
+    expect(contractReason(() => createReviewViewer(extra as unknown as Record<string, unknown>))).toBe("invalid_transport_io");
+    expect(contractReason(() => createReviewViewer({ identityTransport: {}, onState: () => {} } as unknown as Record<string, unknown>))).toBe("invalid_transport_io");
+    expect(contractReason(() => createReviewViewer(5 as unknown as Record<string, unknown>))).toBe("invalid_transport_io");
+  });
+});
 
 describe("ui review model: constants and the D1 digest prohibition", () => {
   test("the two S7 constants are the shipped bounds", () => {

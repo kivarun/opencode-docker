@@ -296,6 +296,19 @@ describe("ui lifecycle-history model: the revision-pinned two-stream merge", () 
     expect(contractReason(() => applyIdentityPage(state, parseIdentityDocument(identityPageA, RUN), 0))).toBe("stale_page");
   });
 
+  test("a page whose after does not equal the requested cursor is stale (terminal and non-terminal)", () => {
+    // the same corrective binding the S7 review merge owns: the page
+    // must carry exactly the requested after — a foreign page.after
+    // (terminal next_after null or a non-terminal continuation) never
+    // completes the wrong stream
+    const state = createLifecycleHistoryState(RUN, 24);
+    const foreignTerminal = { ...identityPageB, after: 99 };
+    expect(contractReason(() => applyIdentityPage(state, parseIdentityDocument(foreignTerminal, RUN), 0))).toBe("stale_page");
+    const foreignNonTerminal = { ...identityPageA, after: 3, next_after: IDENTITY_RECORDS_A.length + 3 };
+    expect(contractReason(() => applyIdentityPage(state, parseIdentityDocument(foreignNonTerminal, RUN), 0))).toBe("stale_page");
+    expect(contractReason(() => applyBindingsPage(state, parseExecutionBindingsDocument({ ...bindingsPage, after: 1 }, RUN), 0))).toBe("stale_page");
+  });
+
   test("hostile states and wrong kinds fail closed", () => {
     expect(contractReason(() => createLifecycleHistoryState("../x", 1))).toBe("invalid_run_id");
     expect(contractReason(() => createLifecycleHistoryState(RUN, 0))).toBe("invalid_shape");

@@ -355,8 +355,19 @@ describe("ui review wiring: the real module under the fake DOM", () => {
   });
 
   test("v6. the transport retry at the same offset preserves the retained bytes and the decoder state", async () => {
-    const firstBytes = OUTPUT_BYTES.subarray(0, 4);
-    const secondBytes = OUTPUT_BYTES.subarray(4);
+    // A real split-multibyte vector: "abcé body" — é is 0xc3 0xa9, and the
+    // first chunk ends exactly after the lead byte 0xc3. The continuation
+    // therefore carries the trail byte 0xa9 alone; only a preserved
+    // decoder state can complete é (a fresh decoder would emit U+FFFD).
+    const retryBytes = Buffer.concat([
+      Buffer.from("abc", "utf8"),
+      Buffer.from([0xc3]),
+      Buffer.from([0xa9]),
+      Buffer.from(" body", "utf8"),
+    ]);
+    const retryText = retryBytes.toString("utf8");
+    const firstBytes = retryBytes.subarray(0, 4);
+    const secondBytes = retryBytes.subarray(4);
     const { harness, probe } = await harnessOf({
       identityPages: IDENTITY_COMPLETE,
       agentOutput: (_path, attempt) => {
@@ -366,8 +377,8 @@ describe("ui review wiring: the real module under the fake DOM", () => {
         }
         return jsonResponse(
           attempt === 0
-            ? agentOutputDocument({ returned_byte_count: firstBytes.length, next_offset: firstBytes.length, data_base64: firstBytes.toString("base64") })
-            : agentOutputDocument({ offset: firstBytes.length, returned_byte_count: secondBytes.length, data_base64: secondBytes.toString("base64") }),
+            ? agentOutputDocument({ byte_count: retryBytes.length, returned_byte_count: firstBytes.length, next_offset: firstBytes.length, data_base64: firstBytes.toString("base64") })
+            : agentOutputDocument({ byte_count: retryBytes.length, offset: firstBytes.length, returned_byte_count: secondBytes.length, data_base64: secondBytes.toString("base64") }),
         );
       },
     });
@@ -375,17 +386,22 @@ describe("ui review wiring: the real module under the fake DOM", () => {
     await Bun.sleep(10);
     harness.reviewOpenOutputRow(0);
     await Bun.sleep(10);
+    // the lead byte 0xc3 stays pending in the decoder: "abc" only
     expect(harness.reviewOutputStatusText()).toContain("Streaming content (4 bytes retained");
+    expect(harness.reviewOutputBodyText()).toBe("abc");
+    expect(harness.reviewOutputBodyText().includes("\uFFFD")).toBe(false);
     // the explicit continuation hits the transport failure
     harness.element("review-output-load-more").click();
     await Bun.sleep(10);
     expect(harness.reviewOutputStatusText()).toContain("Failed (transport: network_error).");
     expect(harness.reviewButtonState("review-output-retry").hidden).toBe(false);
     // the retry re-issues the SAME continuation (offset 4) and the same
-    // streaming decoder still holds the retained prefix
+    // streaming decoder still holds the pending lead byte 0xc3
     harness.element("review-output-retry").click();
     await Bun.sleep(10);
-    expect(harness.reviewOutputBodyText()).toBe(OUTPUT_TEXT);
+    expect(harness.reviewOutputBodyText()).toBe(retryText);
+    expect(harness.reviewOutputBodyText().includes("\uFFFD")).toBe(false);
+    expect(harness.reviewOutputBodyText().split("é").length - 1).toBe(1);
     expect(harness.reviewOutputStatusText()).toContain("served digest is bound");
     // the retry re-issues the exact same continuation (a transport retry
     // is the same target identity at the same offset)

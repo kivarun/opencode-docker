@@ -6470,6 +6470,9 @@ function acceptStreamPage(stream, page, requestedAfter) {
   if (typeof requestedAfter !== "number" || !Number.isSafeInteger(requestedAfter) || requestedAfter < 0) {
     throw new UiContractError("invalid_cursor");
   }
+  if (page["after"] !== requestedAfter) {
+    throw new UiContractError("stale_page");
+  }
   if (requestedAfter !== stream["cursor"]) {
     throw new UiContractError("stale_page");
   }
@@ -7402,6 +7405,9 @@ export function applyPlanTasksIdentityPage(state, page, requestedAfter) {
     throw new UiContractError("invalid_state");
   }
   if (page["revision"] !== state["pin"]) {
+    throw new UiContractError("stale_page");
+  }
+  if (page["after"] !== requestedAfter) {
     throw new UiContractError("stale_page");
   }
   if (requestedAfter !== state["identity"]["cursor"]) {
@@ -8401,6 +8407,9 @@ export function applyReviewIdentityPage(state, page, requestedAfter) {
   if (page["revision"] !== state["pin"]) {
     throw new UiContractError("stale_page");
   }
+  if (page["after"] !== requestedAfter) {
+    throw new UiContractError("stale_page");
+  }
   if (requestedAfter !== state["identity"]["cursor"]) {
     throw new UiContractError("stale_page");
   }
@@ -8690,7 +8699,7 @@ export function agentOutputRequestPath(runId, executionIndex, outputId, offset, 
   if (!isSafeId(runId) || !isSafeId(outputId) || !isPositiveSafeIndex(executionIndex)) {
     throw new UiContractError("invalid_request");
   }
-  if (!isSafeIndex(offset) || !isPositiveSafeIndex(limit) || limit > S7_BODY_RETAINED_BYTES_CAP) {
+  if (!isSafeIndex(offset) || !isPositiveSafeIndex(limit) || limit > S7_AGENT_OUTPUT_CHUNK_LIMIT_DEFAULT) {
     throw new UiContractError("invalid_cursor");
   }
   return `/v1/runs/${runId}/agent-outputs/${executionIndex}/${outputId}?offset=${offset}&limit=${limit}`;
@@ -8934,7 +8943,19 @@ export function deriveReviewView(state) {
  * browser storage.
  */
 export function createReviewViewer(io) {
-  if (!isRecord(io) || !isRecord(io["identityTransport"]) || !isRecord(io["agentOutputTransport"]) || typeof io["onState"] !== "function") {
+  if (!isRecord(io)) {
+    throw new UiContractError("invalid_transport_io");
+  }
+  const ioKeys = Object.keys(io);
+  if (
+    ioKeys.length !== 3 ||
+    !ioKeys.includes("identityTransport") ||
+    !ioKeys.includes("agentOutputTransport") ||
+    !ioKeys.includes("onState") ||
+    !isRecord(io["identityTransport"]) ||
+    !isRecord(io["agentOutputTransport"]) ||
+    typeof io["onState"] !== "function"
+  ) {
     throw new UiContractError("invalid_transport_io");
   }
   const identityTransport = io["identityTransport"];

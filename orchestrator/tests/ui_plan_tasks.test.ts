@@ -401,6 +401,13 @@ describe("plan/tasks S6: the pinned ledger merge", () => {
     expect(derivePlanTasksView(complete).complete).toBe(true);
     expectContractError("non-identity page", () => applyPlanTasksIdentityPage(complete, planDocument(), 0));
   });
+  test("a page whose after does not equal the requested cursor is stale (terminal and non-terminal)", () => {
+    // the same corrective binding the S5 core and the S7 review merge
+    // own: the page must carry exactly the requested after
+    const state = createPlanTasksState(RUN, 1);
+    expectContractError("foreign terminal page.after", () => applyPlanTasksIdentityPage(state, identityPage(1, 3, [planRecord], null), 0));
+    expectContractError("foreign non-terminal page.after", () => applyPlanTasksIdentityPage(state, identityPage(1, 5, [planRecord], 2), 0));
+  });
   test("derivePlanTasksView guards its input", () => {
     expectContractError("state hostile", () => derivePlanTasksView({ runId: RUN } as never));
   });

@@ -543,7 +543,11 @@ describe("ui events model: source restrictions of the events layer", () => {
     // and their shared page-acceptance core)
     // since S6 the plan/tasks slice adds its own ledger page merges
     // (the pinned identity ledger page and the plan revision page) and
-    // S7 adds the review page merge, so the total is now nine
-    expect(appSource.split('"stale_page"').length - 1).toBe(9);
+    // S7 adds the review page merge, so the total is now twelve: the
+    // revision, the requested cursor and — since the corrective review
+    // delivery — the page.after triple binding is owned once per
+    // merge family (two in the shared stream core, one in the S6
+    // ledger merge, three in the S7 review merge)
+    expect(appSource.split('"stale_page"').length - 1).toBe(12);
   });
 });
