@@ -10286,22 +10286,36 @@ async function refreshRuns(announce) {
   showResultFailure(result);
 }
 
-let loadMoreRunsInFlight = false;
+let loadMoreRunsInFlight = null;
 
 async function loadMoreRuns() {
-  // The Load more single-flight contract: a second press while a
-  // request is in flight is inert (exactly one GET per cursor and one
-  // page application); a response that lost the race against a Refresh
-  // is byte-inert through the generation guard.
-  if (runsState.nextAfter === null || loadMoreRunsInFlight) {
+  // The Load more single-flight contract: a request is identified by
+  // the (cursor, generation) pair captured at issue. A second press for
+  // the SAME pair is inert (exactly one GET per cursor at one
+  // generation and one page application). A publish that advanced the
+  // generation (e.g. a Refresh that installed a new non-null cursor)
+  // permits a fresh request BEFORE the older one completes, and the
+  // superseded older response stays byte-inert through the generation
+  // guard. A request's release clears only its own token, never a
+  // newer one.
+  const after = runsState.nextAfter;
+  if (after === null) {
     return;
   }
-  loadMoreRunsInFlight = true;
+  const generation = runsGuard.current();
+  const token = loadMoreRunsInFlight;
+  if (
+    token !== null &&
+    token.after === after &&
+    token.generation === generation
+  ) {
+    return;
+  }
+  const issued = { after, generation };
+  loadMoreRunsInFlight = issued;
   try {
-    const generation = runsGuard.current();
-    const after = runsState.nextAfter;
     const result = expectDiscoveryModel(await requestApiJson(fetchImplementation, runsPagePath(after)), "runs");
-    if (!runsGuard.isCurrent(generation)) {
+    if (!runsGuard.isCurrent(issued.generation)) {
       return;
     }
     if (result.ok && result.model.kind === "runs") {
@@ -10313,7 +10327,9 @@ async function loadMoreRuns() {
     }
     showResultFailure(result);
   } finally {
-    loadMoreRunsInFlight = false;
+    if (loadMoreRunsInFlight === issued) {
+      loadMoreRunsInFlight = null;
+    }
   }
 }
 

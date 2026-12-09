@@ -190,7 +190,7 @@ function makeFetch(plan: ApplyPlan = {}) {
       const pageIndex = runsSeq.index;
       runsSeq.index += 1;
       runsGets.push(path);
-      if (plan.runsHoldFrom !== undefined && pageIndex >= plan.runsHoldFrom) {
+      if (plan.runsHoldFrom !== undefined && pageIndex >= plan.runsHoldFrom && path.includes("after=")) {
         await plan.runsGate?.promise;
       }
       return jsonResponse(current ?? { schema_version: 1, kind: "error", layer: "registry", reason: "invalid_registry" });
@@ -882,6 +882,49 @@ describe("project apply wiring: the S8 corrective Load more single-flight contra
       // one page-2 application: run-b appears exactly once in the rows
       const rows = harness.runRows();
       expect(rows.filter((row) => row === "run-b")).toHaveLength(1);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  test("a stale in-flight cursor does not block the refresh's new cursor", async () => {
+    let releaseRuns: () => void = () => undefined;
+    const gate = { promise: new Promise<void>((resolve) => { releaseRuns = resolve; }) };
+    const { harness, wire } = await bootWith({
+      projectsApply: true,
+      runsDocuments: [
+        { ...runsPageDocument(["run-a"]), next_after: "run-b" },
+        // the held original Load more request (cursor run-b)
+        { schema_version: 1, kind: "runs", runs: [{ run_id: "run-b", project_id: "project-a", project_available: true }], next_after: null },
+        // the Refresh page: a new model with a NON-null cursor run-c
+        { ...runsPageDocument(["run-a", "run-b"], "project-a", true), next_after: "run-c" },
+        // the page the new cursor requests until the release of A
+        { schema_version: 1, kind: "runs", runs: [{ run_id: "run-c", project_id: "project-a", project_available: true }], next_after: null },
+      ],
+      runsHoldFrom: 1,
+      runsGate: gate,
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.click("load-more");
+    harness.click("refresh-runs");
+    await wait();
+    // the refresh installed cursor run-c; the new press must reach the
+    // wire BEFORE the held run-b request completes
+    harness.click("load-more");
+    releaseRuns();
+    await wait();
+    try {
+      expect(wire.runsGets.filter((path) => path.includes("after=run-b"))).toHaveLength(1);
+      expect(wire.runsGets.filter((path) => path.includes("after=run-c"))).toHaveLength(1);
+      // B applied exactly once; the released A response stayed
+      // byte-inert (no duplicated run-b, no extra rows)
+      const rows = harness.runRows();
+      expect(rows.filter((row) => row === "run-b")).toHaveLength(1);
+      expect(rows.filter((row) => row === "run-c")).toHaveLength(1);
+      expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+      expect(harness.element("load-more").hidden).toBe(true);
     } finally {
       harness.dispose();
     }
