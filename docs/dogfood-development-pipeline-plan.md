@@ -95,7 +95,7 @@ General task scheduling and arbitrary stage DAG execution are later work.
 | 3 | Hard read-only reviewer | Complete (9863be3 + a37fe9f + 1fb634c; CI 42621186802; live UAT 2026-11-09) |
 | 4 | Separate development pipeline bundle | Complete (3c7caa1; CI 42831456815 — build evidence; bundle contract proven by the permanent suite, no live UAT required) |
 | 5 | Real dogfood UAT with revision and Apply | Incomplete with attempts |
-| 6 | UI model and implementation based on UAT evidence | In progress — IA accepted; prerequisites P-3 (afe57ca; CI 43466470183), P-1 (abf95e5; CI 43903686912) and P-2 (9b08980 + corrective 00422ee; CI 44103077865 / 44113220025) landed and Complete; UI slices S1–S3 Complete (see their records below) and S4 Complete (7f79b43 → 451e63b → 47adeb50; CI 45370189214 / 45376514804 / 45397965027); the S5 prerequisite S5-P0 is landed and Complete (d0a9e4c + b0d1abe; CI 45603562120 / 45638353441 — see its record below); UI slice S5 is landed at f4f4918 (CI 45665448794) pending its completion record; UI slice S6 — the read-only plan-and-tasks slice — is landed and Complete (9760b14 → 03bf57b → f107e02; CI 45874583269 / 45970265843 / 45986117926 — see its record below); UI slice S7 — the read-only review slice — is landed and Complete (67a2567 → 11521ab; CI 47835439096 / 48034861386 — see its record below); UI slice S8 not started |
+| 6 | UI model and implementation based on UAT evidence | In progress — IA accepted; prerequisites P-3 (afe57ca; CI 43466470183), P-1 (abf95e5; CI 43903686912) and P-2 (9b08980 + corrective 00422ee; CI 44103077865 / 44113220025) landed and Complete; UI slices S1–S3 Complete (see their records below) and S4 Complete (7f79b43 → 451e63b → 47adeb50; CI 45370189214 / 45376514804 / 45397965027); the S5 prerequisite S5-P0 is landed and Complete (d0a9e4c + b0d1abe; CI 45603562120 / 45638353441 — see its record below); UI slice S5 is landed at f4f4918 (CI 45665448794) pending its completion record; UI slice S6 — the read-only plan-and-tasks slice — is landed and Complete (9760b14 → 03bf57b → f107e02; CI 45874583269 / 45970265843 / 45986117926 — see its record below); UI slice S7 — the read-only review slice — is landed and Complete (67a2567 → 11521ab; CI 47835439096 / 48034861386 — see its record below); UI slice S8 — the Apply capability card — is landed and Complete (54db267 → d5c2c63 → 1c8cd6d; CI 48091223238 / 48300239082 / 48324047710 — see its record below) |
 
 Drift-control record (2026-11-12): the plan contains no formal Complete-gate
 for an increment's successor. Per explicit operator decision, Increment 6 is
@@ -714,6 +714,105 @@ Evidence (accepted close-out):
 Out of scope (unchanged): UI slice S8, any Apply/write-path work, content
 redaction, final-workspace durable sealing, streaming downloads, and any
 HTTP schema or orchestrator CLI change.
+
+### S8 Complete: the Apply capability card (2026-12-09)
+
+The S8 slice — the `#project-apply-capability` card in the `Project apply`
+panel — is landed and **Complete** through a delivery-plus-two-correctives
+review chain whose production verdict is GO at
+`1c8cd6d766a3c5f4ade2e3dbf3a0e3a9d817c959` (corrective cycle-2), grown
+from the card slice `54db267d6fc6e7c957959610c0fc713a6ee7b872` on the
+pre-S8 base `8e87a6e41bc9f8ff2efaf140addf918ce82d09b4`.
+
+Landing chain and CI (each run success on the exact SHA):
+
+- `54db267…` (CI 48091223238) — the card: exactly three render sites
+  driven by the single tri-state owner `deriveRunRailCapability` over the
+  already-shipped registry/discovery state; `available` → "Available in
+  effective configuration", `unavailable` → "Unavailable in effective
+  configuration" (both through the one owner `authorityFor(state.runId)`
+  resolved inside `renderProjectApply`, the runId binding gate, `none` →
+  cleared+hidden, one `renderRuns` publish call plus the synchronous
+  selection-transition clear); eligibility/machinery untouched; D-3
+  (surfacing the registry `project_apply` flag end-to-end) explicitly out
+  of scope. The commit also fixed a latent defect its pins exposed:
+  `createGenerationGuard.current()` was absent and every Load more click
+  crashed with a TypeError before any page publish.
+- `d5c2c63…` (CI 48300239082) — corrective cycle-1: the revived Load-more
+  path closed as a single-flight contract (a second press while a request
+  is in flight is inert; a response that lost the race against a Refresh
+  stays byte-inert) plus the owner/interface pins.
+- `1c8cd6d…` (CI 48324047710) — corrective cycle-2: the single-flight
+  marker became a TOKEN `{after, generation}` — the r2 reviewer's reachable
+  sequence (a held cursor-A request, a Refresh publishing cursor B, cursor
+  B silently blocked forever by the stale flag) closed: the same active
+  pair is inert, a generation-advancing publish permits the new cursor
+  before the old release, the older response stays byte-inert through
+  `isCurrent`, a request's `finally` clears only its own token, and a
+  failed refresh permits a same-cursor retry in the new generation.
+
+Honest process records:
+
+- Red-first classification of the whole S8 window: 14 true red-before
+  card pins (executed RED on clean `8e87a6e` before the first production
+  edit), 2 mid-implementation Load-more card tests with NO red-before
+  (disclosed as retrospective classification, never claimed red-first),
+  the cycle-1 red is the double-click single-flight pin, the cycle-2 red
+  is the stale-cursor pin (final form, after the fixture correction that
+  keys the hold on `after=`-cursor requests only — the ordinal-keyed first
+  form is shipped in the evidence as an insufficient, confounded
+  attempt), and three disclosed green-at-base shipped-behavior pins
+  (refresh-race byte-inert, owner `current()` non-consuming, the exact
+  `{next,current,isCurrent}` interface).
+- Version retraction (verbatim, binding for every future reference to the
+  `54db267…` message): the message's clause "the single renderRuns
+  publish call retires a published claim on Refresh and Load more flips"
+  is RETRACTED — the actual and documented contract is that a flip
+  re-delivered as a duplicate by a later (accumulated) runs page keeps
+  the first-match authority; the retirement is Refresh-reachable.
+- The r1 report's base expect() value (87084) was a transcription error;
+  the r1 base log says 87083, so the r1 delta was +133, not +132.
+
+Official full-suite A/B (stable pair, primary logs in the accepted
+evidence tar):
+
+- base `8e87a6e`: 4681 pass / 130 fail / 87083 expect() / 4811 tests
+  across 176 files (487.12 s) — runner errors: 2 base-only unhandled
+  between-test callbacks in `tests/ui_inspect_http.test.ts` (late
+  after-teardown continuations touching `renderLifecycleHistory`), not
+  Apply timeouts and not members of the 130-name fail set; the candidate
+  run shows zero such errors and NO runner-error equality is claimed.
+- candidate `1c8cd6d`: 4702 pass / 130 fail / 87291 expect() / 4832 tests
+  across 176 files (484.02 s).
+- Failure-name sets byte-identical (both SHA-256
+  `50049ce527ba101b7f33a3768b33caec2aa53d6fb84fa9a11a7c9335d818a54a`,
+  the stable value of the S7/S8 pairs), no `smoke` member; delta
+  +21 tests / +208 expect() / −0 failures. One discarded first base run
+  (4679/132) carried a flake pair of two extra `signal…`-named v1-smoke
+  members absent from every prior base run and from the candidate; both
+  its fail lists are shipped in the evidence.
+
+Evidence (accepted close-out):
+
+- Delivery report (authoritative):
+  `/exchange/outbox/increment-6-s8-delivery-report-r3-rev2.md`, SHA-256
+  `a49040767874e8b812a82687a842acace33ee344f207ddbe263d7111a4bdbc17`
+  (documentary-revision chain r1 → r2 (NO-GO, production blocker) → r3
+  (NO-GO, documentary only) → r3-rev1 → r3-rev2; preflight r3 GA earlier).
+- Evidence archives: the card slice
+  `increment-6-s8-evidence.tar.gz` (SHA-256
+  `cce65a462366e8e57376c1665fbacbfbbca3a79773a97f382455fb8901f70445`),
+  cycle-1 `increment-6-s8-corrective-evidence.tar.gz` (SHA-256
+  `3e311bb55fd61e11d6338ec3f8703040f06de548499baa0c787beb145f6c6b26`),
+  cycles/revision-window `increment-6-s8-corrective2-evidence.tar.gz`
+  (SHA-256
+  `30e5ad6551b78bbe66a5c7543020ca79b5cd1a4c6fcbd8dcebf7f341e9d6832d`;
+  11 evidence files + `MANIFEST.sha256` — 12 archive members total,
+  `sha256sum -c MANIFEST.sha256` verified 11/11 manifest entries).
+
+Out of scope (unchanged): D-3 registry-flag surfacing, automatic Apply or
+wait-action policy, content redaction, any new POST surface, and any HTTP
+schema or orchestrator CLI change.
 
 ### Prerequisite P-3 landed: durable-identity projection (2026-11-13)
 
