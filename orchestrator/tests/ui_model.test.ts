@@ -1284,6 +1284,21 @@ describe("ui v2: one mutation in flight and stale GET suppression", () => {
     expect(guard.isCurrent(first)).toBe(false);
     expect(guard.isCurrent(second)).toBe(true);
   });
+
+  test("current() returns the current generation without consuming it", () => {
+    const guard = createGenerationGuard();
+    expect(guard.next()).toBe(1);
+    expect(guard.current()).toBe(1);
+    expect(guard.current()).toBe(1);
+    expect(guard.isCurrent(guard.current())).toBe(true);
+    expect(guard.next()).toBe(2);
+    expect(guard.current()).toBe(2);
+  });
+
+  test("the generation guard exposes exactly the three methods", () => {
+    const guard = createGenerationGuard();
+    expect([...Object.keys(guard)].sort()).toEqual(["current", "isCurrent", "next"]);
+  });
 });
 
 describe("ui v2: the one mutation flow", () => {

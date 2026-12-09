@@ -10286,24 +10286,35 @@ async function refreshRuns(announce) {
   showResultFailure(result);
 }
 
+let loadMoreRunsInFlight = false;
+
 async function loadMoreRuns() {
-  if (runsState.nextAfter === null) {
+  // The Load more single-flight contract: a second press while a
+  // request is in flight is inert (exactly one GET per cursor and one
+  // page application); a response that lost the race against a Refresh
+  // is byte-inert through the generation guard.
+  if (runsState.nextAfter === null || loadMoreRunsInFlight) {
     return;
   }
-  const generation = runsGuard.current();
-  const after = runsState.nextAfter;
-  const result = expectDiscoveryModel(await requestApiJson(fetchImplementation, runsPagePath(after)), "runs");
-  if (!runsGuard.isCurrent(generation)) {
-    return;
+  loadMoreRunsInFlight = true;
+  try {
+    const generation = runsGuard.current();
+    const after = runsState.nextAfter;
+    const result = expectDiscoveryModel(await requestApiJson(fetchImplementation, runsPagePath(after)), "runs");
+    if (!runsGuard.isCurrent(generation)) {
+      return;
+    }
+    if (result.ok && result.model.kind === "runs") {
+      runsState = applyRunsPage(runsState, result.model);
+      renderRuns(runsState);
+      renderRunRail();
+      setStatus("More runs loaded.");
+      return;
+    }
+    showResultFailure(result);
+  } finally {
+    loadMoreRunsInFlight = false;
   }
-  if (result.ok && result.model.kind === "runs") {
-    runsState = applyRunsPage(runsState, result.model);
-    renderRuns(runsState);
-    renderRunRail();
-    setStatus("More runs loaded.");
-    return;
-  }
-  showResultFailure(result);
 }
 
 function readInputRows() {

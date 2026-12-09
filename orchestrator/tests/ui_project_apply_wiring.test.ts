@@ -113,9 +113,12 @@ interface ApplyPlan {
   /** The sequential `/v1/runs` documents (Refresh consumes [0], Load
    * more [1]; a parser-failing document keeps the previous runs model). */
   readonly runsDocuments?: Array<Record<string, unknown>>;
-  /** When set, the inspect GET of that run id returns an error document
-   * (the failed-inspect selection window). */
+  /** The inspect GETs to observe. */
   readonly inspectFailRun?: string;
+  /** When set, every `/v1/runs` response at page index >= this value
+   * waits on `runsGate.promise` (a held Load more response). */
+  readonly runsHoldFrom?: number;
+  readonly runsGate?: { readonly promise: Promise<void> };
   readonly runStatus?: string;
   /** When set, a POST marked `hold: true` waits on this gate. */
   readonly postGate?: { readonly promise: Promise<void> };
@@ -123,6 +126,7 @@ interface ApplyPlan {
 
 function makeFetch(plan: ApplyPlan = {}) {
   const changesGets: string[] = [];
+  const runsGets: string[] = [];
   const applyPosts: Array<{ path: string; body: string }> = [];
   const applyGets: string[] = [];
   const inspectGets: string[] = [];
@@ -183,7 +187,12 @@ function makeFetch(plan: ApplyPlan = {}) {
         runs === undefined
           ? runsPageDocument(["run-a", "run-b"])
           : runs[runsSeq.index] ?? runs[runs.length - 1];
+      const pageIndex = runsSeq.index;
       runsSeq.index += 1;
+      runsGets.push(path);
+      if (plan.runsHoldFrom !== undefined && pageIndex >= plan.runsHoldFrom) {
+        await plan.runsGate?.promise;
+      }
       return jsonResponse(current ?? { schema_version: 1, kind: "error", layer: "registry", reason: "invalid_registry" });
     }
     if (path.includes("/project-applies/")) {
@@ -224,7 +233,7 @@ function makeFetch(plan: ApplyPlan = {}) {
     }
     throw new Error(`unexpected fetch path: ${path}`);
   };
-  return { fetchImpl, changesGets, applyPosts, applyGets, inspectGets, runMutationPosts };
+  return { fetchImpl, changesGets, applyPosts, applyGets, inspectGets, runMutationPosts, runsGets };
 }
 
 function applyPostAt(wire: ReturnType<typeof makeFetch>, index: number): { path: string; body: string } {
@@ -842,6 +851,77 @@ describe("project apply wiring: the S8 capability card", () => {
     expect(harness.applyCapabilityRendered()).toBe(true);
     expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
     harness.dispose();
+  });
+});
+
+describe("project apply wiring: the S8 corrective Load more single-flight contract", () => {
+  test("a second Load more click while the first request is in flight sends exactly one GET and applies one page", async () => {
+    let releaseRuns: () => void = () => undefined;
+    const gate = { promise: new Promise<void>((resolve) => { releaseRuns = resolve; }) };
+    const { harness, wire } = await bootWith({
+      projectsApply: true,
+      runsDocuments: [
+        { ...runsPageDocument(["run-a"]), next_after: "run-b" },
+        { schema_version: 1, kind: "runs", runs: [{ run_id: "run-a", project_id: "project-a", project_available: true }, { run_id: "run-b", project_id: "project-a", project_available: true }], next_after: null },
+      ],
+      runsHoldFrom: 1,
+      runsGate: gate,
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.click("load-more");
+    // the first request is in flight (held); the second click must not
+    // send a second GET
+    harness.click("load-more");
+    releaseRuns();
+    await wait();
+    try {
+      expect(wire.applyGets).toHaveLength(0);
+      expect(wire.runsGets.filter((path) => path.includes("after=run-b"))).toHaveLength(1);
+      // one page-2 application: run-b appears exactly once in the rows
+      const rows = harness.runRows();
+      expect(rows.filter((row) => row === "run-b")).toHaveLength(1);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  test("a held Load more response that loses the refresh race is byte-inert", async () => {
+    let releaseRuns: () => void = () => undefined;
+    const gate = { promise: new Promise<void>((resolve) => { releaseRuns = resolve; }) };
+    const { harness } = await bootWith({
+      projectsApply: true,
+      runsDocuments: [
+        { ...runsPageDocument(["run-a"]), next_after: "run-b" },
+        // the late Load more page (held; consumed while the request is
+        // in flight) that the refresh already superseded
+        { schema_version: 1, kind: "runs", runs: [{ run_id: "run-b", project_id: "project-a", project_available: true }], next_after: null },
+        // the Refresh page: a full rebuild with a null cursor
+        { ...runsPageDocument(["run-a", "run-b"], "project-a", true), next_after: null },
+      ],
+      runsHoldFrom: 1,
+      runsGate: gate,
+    });
+    await selectTerminalRun(harness);
+    await wait();
+    expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    harness.click("load-more");
+    harness.click("refresh-runs");
+    await wait();
+    releaseRuns();
+    await wait();
+    try {
+      // the late page must not apply: the rows stay the Refresh rebuild
+      // (run-a, run-b) with no second run-b appended
+      const rows = harness.runRows();
+      expect(rows.filter((row) => row === "run-b")).toHaveLength(1);
+      // the refresh page's null cursor hid the Load more control
+      expect(harness.element("load-more").hidden).toBe(true);
+      expect(harness.applyCapabilityText()).toBe("Available in effective configuration");
+    } finally {
+      harness.dispose();
+    }
   });
 });
 
