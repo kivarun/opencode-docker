@@ -734,7 +734,7 @@ Landing chain and CI (each run success on the exact SHA):
   resolved inside `renderProjectApply`, the runId binding gate, `none` →
   cleared+hidden, one `renderRuns` publish call plus the synchronous
   selection-transition clear); eligibility/machinery untouched; D-3
-  (surfacing the registry `project_apply` flag end-to-end) explicitly out
+  (the no-recovery-record honest empty-state disposition) explicitly out
   of scope. The commit also fixed a latent defect its pins exposed:
   `createGenerationGuard.current()` was absent and every Load more click
   crashed with a TypeError before any page publish.
@@ -810,7 +810,8 @@ Evidence (accepted close-out):
   11 evidence files + `MANIFEST.sha256` — 12 archive members total,
   `sha256sum -c MANIFEST.sha256` verified 11/11 manifest entries).
 
-Out of scope (unchanged): D-3 registry-flag surfacing, automatic Apply or
+Out of scope (unchanged): D-3 (the no-recovery-record honest
+empty-state disposition), automatic Apply or
 wait-action policy, content redaction, any new POST surface, and any HTTP
 schema or orchestrator CLI change.
 
