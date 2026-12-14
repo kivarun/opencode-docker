@@ -30,7 +30,11 @@ import {
   setLibcErrno,
   type ApplyFixtureEntry,
 } from "./apply_fixtures.ts";
-import { realApplyFdOps } from "../src/pipeline_v2_apply_fd_internal.ts";
+import { realApplyFdOps, type ApplyFdOps } from "../src/pipeline_v2_apply_fd_internal.ts";
+import { applyPreparedProjectCore } from "../src/pipeline_v2_project_apply_writer_internal.ts";
+import { preparePipelineV2ProjectApplyCore } from "../src/pipeline_v2_project_apply_internal.ts";
+import { faultProbeIo } from "./apply_fixtures.ts";
+import { realProjectWorkspaceVerifyIo } from "../src/pipeline_v2_project_provenance_store_internal.ts";
 
 const ROOTS: string[] = [];
 const tmp = async (label: string): Promise<string> => {
@@ -727,6 +731,142 @@ describe("apply writer: end state (suite F)", () => {
       if (typeof value === "object" && value !== null) {
         expect(Object.isFrozen(value)).toBe(true);
       }
+    }
+  });
+});
+
+describe("writer integration: transport-owned SELinux policy", () => {
+  const WORKSPACE_VALUE = (() => {
+    const hex = "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f776f726b73706163655f743a733000";
+    const out = new Uint8Array(hex.length / 2);
+    for (let index = 0; index < out.length; index += 1) {
+      out[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+    }
+    return out;
+  })();
+
+  async function preparedWithTransportProbe(
+    label: string,
+    spec: Entry[],
+    worker?: (ws: string) => Promise<void>,
+  ): Promise<Awaited<ReturnType<typeof buildFinalizedApplyRun>>> {
+    const fixture = await buildFinalizedApplyRun(`writer-selinux-${label}`, { source: spec, worker });
+    const probe = faultProbeIo();
+    probe.setXattrOverride(async () => ["security.selinux"]);
+    probe.setAclOverride(async (_path, name) =>
+      name === "security.selinux" ? { present: true, value: WORKSPACE_VALUE } : null);
+    await preparePipelineV2ProjectApplyCore(
+      {
+        applyStoreRoot: fixture.applyStoreRoot,
+        applyId: "applyone",
+        runId: fixture.runId,
+        projectId: "proj1",
+        projectRoot: fixture.operatorProject,
+        observation: fixture.observation,
+        stateRoot: fixture.stateRoot,
+      },
+      { docIo: realImmutableDocumentIo, stateIo: defaultPipelineStateIo, verifyIo: realProjectWorkspaceVerifyIo, fileStreamIo: realProjectFileStreamIo, probeIo: probe.io },
+    );
+    return fixture;
+  }
+
+  /** fdOps with every xattr list/value answered with the transport form. */
+  function transportFdOps(names: string[], value: Uint8Array | null): ApplyFdOps {
+    const listBytes = names.reduce((total, name) => total + name.length + 1, 0);
+    return {
+      ...realApplyFdOps,
+      flistxattr: (fd, buf, size) => {
+        if (buf.length === 0) {
+          return BigInt(listBytes);
+        }
+        const encoded = Buffer.concat(names.map((name) => Buffer.from(`${name}\0`, "utf8")));
+        encoded.copy(buf, 0, 0, Math.min(encoded.length, size));
+        return BigInt(Math.min(encoded.length, size));
+      },
+      fgetxattr: (fd, name, buf, size) => {
+        if (value === null) {
+          setLibcErrno(61);
+          return -1n;
+        }
+        if (buf.length === 0) {
+          return BigInt(value.length);
+        }
+        const copied = Buffer.from(value).copy(buf, 0, 0, Math.min(value.length, size));
+        return BigInt(copied);
+      },
+    } as ApplyFdOps;
+  }
+
+  test("writer-created objects pass the full and final verification under transport labels", async () => {
+    const fixture = await preparedWithTransportProbe("accept", [
+      { path: "a.txt", kind: "file", content: "A" },
+    ], async (ws) => {
+      await writeFile(join(ws, "a.txt"), "A2");
+      await writeFile(join(ws, "added.txt"), "NEW");
+    });
+    const result = await applyPreparedProjectCore(
+      {
+        applyStoreRoot: fixture.applyStoreRoot,
+        applyId: "applyone",
+        projectId: "proj1",
+        projectRoot: fixture.operatorProject,
+      },
+      { docIo: realImmutableDocumentIo, stateIo: defaultPipelineStateIo, fileStreamIo: realProjectFileStreamIo, fdOps: transportFdOps(["security.selinux"], WORKSPACE_VALUE) },
+    );
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.outcome).toBe("applied");
+      if (result.outcome === "applied") {
+        expect(result.completed_step_count).toBeGreaterThan(0);
+      }
+    }
+    expect(await readFile(join(fixture.operatorProject, "added.txt"), "utf8")).toBe("NEW");
+    expect(await readFile(join(fixture.operatorProject, "a.txt"), "utf8")).toBe("A2");
+  });
+
+  test("a foreign extended attribute appearing after preparation refuses full verification", async () => {
+    const fixture = await preparedWithTransportProbe("foreign-name", [
+      { path: "a.txt", kind: "file", content: "A" },
+    ], async (ws) => {
+      await writeFile(join(ws, "a.txt"), "A2");
+    });
+    const before = await fingerprintTree(fixture.operatorProject);
+    const result = await applyPreparedProjectCore(
+      {
+        applyStoreRoot: fixture.applyStoreRoot,
+        applyId: "applyone",
+        projectId: "proj1",
+        projectRoot: fixture.operatorProject,
+      },
+      { docIo: realImmutableDocumentIo, stateIo: defaultPipelineStateIo, fileStreamIo: realProjectFileStreamIo, fdOps: transportFdOps(["security.selinux", "user.note"], WORKSPACE_VALUE) },
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe("unsupported_metadata");
+    }
+    expect(await fingerprintTree(fixture.operatorProject)).toEqual(before);
+  });
+
+  test("a foreign security.selinux value appearing after preparation refuses full verification", async () => {
+    const fixture = await preparedWithTransportProbe("foreign-value", [
+      { path: "a.txt", kind: "file", content: "A" },
+    ], async (ws) => {
+      await writeFile(join(ws, "a.txt"), "A2");
+    });
+    const foreign = WORKSPACE_VALUE.slice();
+    foreign[13] = foreign[13] === 0x63 ? 0x64 : 0x63;
+    const result = await applyPreparedProjectCore(
+      {
+        applyStoreRoot: fixture.applyStoreRoot,
+        applyId: "applyone",
+        projectId: "proj1",
+        projectRoot: fixture.operatorProject,
+      },
+      { docIo: realImmutableDocumentIo, stateIo: defaultPipelineStateIo, fileStreamIo: realProjectFileStreamIo, fdOps: transportFdOps(["security.selinux"], foreign) },
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toBe("unsupported_metadata");
     }
   });
 });

@@ -149,6 +149,64 @@ function currentErrno(): number {
 
 const posixAclAccessXattr = "system.posix_acl_access";
 const transportOwnedSelinuxXattr = "security.selinux";
+
+/**
+ * The typed outcome of the shared two-call extended-attribute value
+ * read (size query, then exact-length read) — the single owner of the
+ * read discipline for BOTH adapters (the path probe and the fd gate).
+ */
+export type TwoCallXattrOutcome =
+  | { readonly kind: "absent" }
+  | { readonly kind: "unreachable" }
+  | { readonly kind: "unreadable" }
+  | { readonly kind: "oversized" }
+  | { readonly kind: "short_read"; readonly announced: number; readonly returned: number }
+  | { readonly kind: "present"; readonly value: Uint8Array };
+
+/**
+ * The single two-call extended-attribute value read: the first call is
+ * the size query, the second the exact-length read. The second call
+ * must return exactly the announced size — a short read is a refusal,
+ * never zero-fill acceptance (permanent pin for both adapters). A
+ * listed attribute that disappears or becomes unreadable between the
+ * calls is a refusal, never an allowed absence.
+ */
+export function readXattrValueTwoCall(
+  query: (buffer: Uint8Array, size: number) => bigint | number,
+  errno: () => number,
+  maxBytes: number,
+): TwoCallXattrOutcome {
+  const size = Number(query(Buffer.alloc(0), 0));
+  if (size < 0) {
+    const code = errno();
+    if (code === 61 /* ENODATA */ || code === 95 /* EOPNOTSUPP */ || code === 38 /* ENOSYS */) {
+      return { kind: "absent" };
+    }
+    if (code === 2 /* ENOENT */) {
+      return { kind: "unreachable" };
+    }
+    return { kind: "unreadable" };
+  }
+  if (size === 0) {
+    return { kind: "present", value: new Uint8Array(0) };
+  }
+  if (size > maxBytes) {
+    return { kind: "oversized" };
+  }
+  const buffer = Buffer.alloc(size);
+  const read = Number(query(buffer, size));
+  if (read < 0) {
+    const code = errno();
+    if (code === 2 /* ENOENT */) {
+      return { kind: "unreachable" };
+    }
+    return { kind: "unreadable" };
+  }
+  if (read !== size) {
+    return { kind: "short_read", announced: size, returned: read };
+  }
+  return { kind: "present", value: buffer.subarray(0, read) };
+}
 const posixAclDefaultXattr = "system.posix_acl_default";
 
 class RealMetadataProbeIo implements MetadataProbeIo {
@@ -191,53 +249,29 @@ class RealMetadataProbeIo implements MetadataProbeIo {
 
   async readXattr(path: string, name: string): Promise<MetadataProbeXattrRead | null> {
     const binding = metadataLibc();
-    // Full value read: the first call is the size query, the second the
-    // exact-length read. The second call must return exactly the
-    // announced size — a short read is a refusal, never zero-fill
-    // acceptance (permanent pin for both adapters).
-    const size = Number(binding.lgetxattr(
-      Buffer.from(`${path}\0`, "utf8"),
-      Buffer.from(`${name}\0`, "utf8"),
-      Buffer.alloc(0),
-      0,
-    ));
-    if (size < 0) {
-      const errno = currentErrno();
-      if (errno === 61 /* ENODATA */ || errno === 95 /* EOPNOTSUPP */ || errno === 38 /* ENOSYS */) {
-        return null;
-      }
-      if (errno === 13 /* EACCES */ || errno === 1 /* EPERM */) {
-        throw new MetadataProbeError("unsupported_metadata", "an extended attribute could not be inspected");
-      }
-      if (errno === 2 /* ENOENT */) {
-        throw new MetadataProbeError("unreachable", "an object disappeared during the metadata probe");
-      }
+    const pathBuffer = Buffer.from(`${path}\0`, "utf8");
+    const nameBuffer = Buffer.from(`${name}\0`, "utf8");
+    const outcome = readXattrValueTwoCall(
+      (buffer, size) => binding.lgetxattr(pathBuffer, nameBuffer, buffer as unknown as Uint8Array, size),
+      currentErrno,
+      MAX_XATTR_VALUE_BYTES,
+    );
+    if (outcome.kind === "absent") {
+      return null;
+    }
+    if (outcome.kind === "unreachable") {
+      throw new MetadataProbeError("unreachable", "an object disappeared during the metadata probe");
+    }
+    if (outcome.kind === "unreadable") {
       throw new MetadataProbeError("unsupported_metadata", "an extended attribute could not be inspected");
     }
-    if (size === 0) {
-      return { present: true, value: new Uint8Array(0) };
-    }
-    if (size > MAX_XATTR_VALUE_BYTES) {
+    if (outcome.kind === "oversized") {
       throw new MetadataProbeError("unsupported_metadata", "an extended attribute is unexpectedly large");
     }
-    const buffer = Buffer.alloc(size);
-    const read = Number(binding.lgetxattr(
-      Buffer.from(`${path}\0`, "utf8"),
-      Buffer.from(`${name}\0`, "utf8"),
-      buffer as unknown as Uint8Array,
-      size,
-    ));
-    if (read < 0) {
-      const errno = currentErrno();
-      if (errno === 2 /* ENOENT */) {
-        throw new MetadataProbeError("unreachable", "an object disappeared during the metadata probe");
-      }
-      throw new MetadataProbeError("unsupported_metadata", "an extended attribute could not be inspected");
-    }
-    if (read !== size) {
+    if (outcome.kind === "short_read") {
       throw new MetadataProbeError("unsupported_metadata", "an extended attribute value read was shorter than announced");
     }
-    return { present: true, value: buffer.subarray(0, read) };
+    return { present: true, value: outcome.value };
   }
 }
 

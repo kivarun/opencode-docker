@@ -24,6 +24,7 @@ import {
 import type { PipelineV2ApplyNode, PipelineV2ApplyPlan, PipelineV2ApplyPlanStep } from "./pipeline_v2_apply_plan_internal.ts";
 import { deepFreezeValue } from "./pipeline_v2_freeze_internal.ts";
 import { isTransportOwnedSelinuxValue } from "./pipeline_v2_apply_selinux_policy_internal.ts";
+import { readXattrValueTwoCall } from "./pipeline_v2_apply_metadata_probe_internal.ts";
 
 /**
  * The verification owner of the project apply filesystem writer: every
@@ -167,36 +168,30 @@ function fdXattrNames(fd: number, fdOps: ApplyFdOps): string[] {
 }
 
 /**
- * The fd twin of the probe's full value read: the first call is the
- * size query, the second the exact-length read. The second call must
- * return exactly the announced size — a short read is a refusal, never
- * zero-fill acceptance (permanent pin for both adapters).
+ * The fd twin of the probe's full value read, delegating to the single
+ * shared two-call discipline owner. A short second read is a refusal,
+ * never zero-fill acceptance (permanent pin for both adapters).
  */
 function fdXattrValue(fd: number, name: string, fdOps: ApplyFdOps): Uint8Array {
   const nameBuffer = Buffer.from(`${name}\0`, "utf8");
-  const size = Number(fdOps.fgetxattr(fd, nameBuffer, Buffer.alloc(0), 0));
-  if (size < 0) {
-    const errno = fdOps.errno();
-    if (errno === FD_ENODATA || errno === FD_ENOTSUP || errno === FD_ENOSYS) {
-      throw applyUnsupportedMetadata("an observed project object carries an unreadable security.selinux value");
-    }
+  const outcome = readXattrValueTwoCall(
+    (buffer, size) => fdOps.fgetxattr(fd, nameBuffer, buffer as Buffer, size),
+    fdOps.errno,
+    MAX_XATTR_VALUE_BYTES,
+  );
+  if (outcome.kind === "absent" || outcome.kind === "unreadable") {
     throw applyUnsupportedMetadata("an observed project object carries an unreadable security.selinux value");
   }
-  if (size === 0) {
-    return new Uint8Array(0);
+  if (outcome.kind === "unreachable") {
+    throw applyUnsupportedMetadata("an observed project object carries an unreadable security.selinux value");
   }
-  if (size > MAX_XATTR_VALUE_BYTES) {
+  if (outcome.kind === "oversized") {
     throw applyUnsupportedMetadata("an observed project object carries an unexpectedly large security.selinux value");
   }
-  const buffer = Buffer.alloc(size);
-  const read = Number(fdOps.fgetxattr(fd, nameBuffer, buffer, size));
-  if (read < 0) {
-    throw applyUnsupportedMetadata("an observed project object carries an unreadable security.selinux value");
-  }
-  if (read !== size) {
+  if (outcome.kind === "short_read") {
     throw applyUnsupportedMetadata("an observed project object carries a short security.selinux value");
   }
-  return buffer.subarray(0, read);
+  return outcome.value;
 }
 
 /**

@@ -15,16 +15,20 @@
  * `user:type:level` grammar. Any category-carrying form, any other
  * user or type, and any mutation of a measured form is refused.
  *
- * This module owns no filesystem access and performs no writes; the
- * consumers stay read-only on the extended-attribute plane.
+ * The authoritative bytes are stored as fully frozen plain number
+ * arrays (frozen array of frozen primitive elements — engine-level
+ * immutable), so no consumer can mutate an exported entry and change
+ * a predicate decision. This module owns no filesystem access and
+ * performs no writes; the consumers stay read-only on the
+ * extended-attribute plane.
  */
 
-const hex = (value: string): Uint8Array => {
-  const out = new Uint8Array(value.length / 2);
-  for (let index = 0; index < out.length; index += 1) {
-    out[index] = parseInt(value.slice(index * 2, index * 2 + 2), 16);
+const hex = (value: string): readonly number[] => {
+  const out: number[] = [];
+  for (let index = 0; index < value.length; index += 2) {
+    out.push(parseInt(value.slice(index, index + 2), 16));
   }
-  return out;
+  return Object.freeze(out);
 };
 
 // Measured raw forms (preflight r11 §2), each with its trailing NUL:
@@ -43,31 +47,30 @@ const SYSTEM_U_RO_PROJECTION = hex(
 
 /**
  * The exact raw `security.selinux` values the docker-helper transport
- * stamps on this enforcing host, including each trailing NUL byte.
- * The entry array itself is frozen; typed-array entries cannot be
- * frozen by the engine, so consumers must never mutate the entries.
+ * stamps on this enforcing host, including each trailing NUL byte, as
+ * fully frozen immutable number-array representations.
  */
-export const TRANSPORT_OWNED_SELINUX_VALUES: readonly Uint8Array[] = Object.freeze([
+export const TRANSPORT_OWNED_SELINUX_VALUES: readonly (readonly number[])[] = Object.freeze([
   SYSTEM_U_WORKSPACE,
   UNCONFINED_U_WORKSPACE,
   SYSTEM_U_RO_PROJECTION,
 ]);
 
-/** Byte-exact full-value comparison against the measured allowlist. */
+/** Byte-exact full-value comparison against the immutable allowlist. */
 export function isTransportOwnedSelinuxValue(raw: Uint8Array): boolean {
-  for (const entry of TRANSPORT_OWNED_SELINUX_VALUES) {
-    if (raw.length === entry.length) {
-      let equal = true;
-      for (let index = 0; index < raw.length; index += 1) {
-        if (raw[index] !== entry[index]) {
-          equal = false;
-          break;
-        }
-      }
-      if (equal) {
-        return true;
+  if (raw.length !== SYSTEM_U_WORKSPACE.length && raw.length !== SYSTEM_U_RO_PROJECTION.length) {
+    return false;
+  }
+  entry: for (const entry of TRANSPORT_OWNED_SELINUX_VALUES) {
+    if (raw.length !== entry.length) {
+      continue;
+    }
+    for (let index = 0; index < raw.length; index += 1) {
+      if (raw[index] !== entry[index]) {
+        continue entry;
       }
     }
+    return true;
   }
   return false;
 }

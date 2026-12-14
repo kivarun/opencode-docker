@@ -121,9 +121,14 @@ describe("apply SELinux transport policy: permanent source pins", () => {
     }
   });
 
-  test("the Apply modules never write extended attributes", async () => {
-    for (const file of ["pipeline_v2_apply_metadata_probe_internal.ts", "pipeline_v2_apply_verify_internal.ts", "pipeline_v2_apply_fd_internal.ts", "pipeline_v2_apply_selinux_policy_internal.ts"]) {
-      const source = await read(`src/${file}`);
+  test("every production Apply module stays read-only on the xattr plane", async () => {
+    const applyModules = [
+      ...new Bun.Glob("src/pipeline_v2_apply_*.ts").scanSync("."),
+      ...new Bun.Glob("src/pipeline_v2_project_apply*.ts").scanSync("."),
+    ].sort();
+    expect(applyModules.length).toBeGreaterThanOrEqual(13);
+    for (const file of applyModules) {
+      const source = await read(file);
       for (const forbidden of ["setxattr", "removexattr", "chcon"]) {
         expect(source.includes(forbidden)).toBe(false);
       }
@@ -137,5 +142,53 @@ describe("apply SELinux transport policy: permanent source pins", () => {
     expect((await read("src/pipeline_v2_apply_verify_internal.ts")).includes(
       'from "./pipeline_v2_apply_selinux_policy_internal.ts"',
     )).toBe(true);
+  });
+});
+
+describe("apply SELinux transport policy: exported-data immutability", () => {
+  const bytesOf = (hex: string): Uint8Array => {
+    const out = new Uint8Array(hex.length / 2);
+    for (let index = 0; index < out.length; index += 1) {
+      out[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+    }
+    return out;
+  };
+  const SYSTEM_U_WORKSPACE = bytesOf(
+    "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f776f726b73706163655f743a733000",
+  );
+  const UNCONFINED_U_WORKSPACE = bytesOf(
+    "756e636f6e66696e65645f753a6f626a6563745f723a646f636b65725f68656c7065725f776f726b73706163655f743a733000",
+  );
+  const SYSTEM_U_RO_PROJECTION = bytesOf(
+    "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f726f5f70726f6a656374696f6e5f743a733000",
+  );
+
+  test("mutating the exported allowlist cannot change any predicate decision", () => {
+    const probes = [
+      SYSTEM_U_WORKSPACE,
+      UNCONFINED_U_WORKSPACE,
+      SYSTEM_U_RO_PROJECTION,
+      bytesOf(
+        "756e636f6e66696e65645f753a6f626a6563745f723a646f636b65725f68656c7065725f726f5f70726f6a656374696f6e5f743a733000",
+      ),
+      bytesOf(
+        "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f72756e74696d655f743a733000",
+      ),
+      new Uint8Array(0),
+    ];
+    const before = probes.map((probe) => isTransportOwnedSelinuxValue(probe));
+    const attempts: Array<() => unknown> = [
+      () => ((TRANSPORT_OWNED_SELINUX_VALUES as unknown as number[][])[0] as number[])[0] = 0x00,
+      () => ((TRANSPORT_OWNED_SELINUX_VALUES as unknown as number[][])[1] as number[]).push(1),
+      () => ((TRANSPORT_OWNED_SELINUX_VALUES as unknown as { length: number }).length = 99),
+      () => (TRANSPORT_OWNED_SELINUX_VALUES as unknown as unknown[]).push([]),
+      () => ((TRANSPORT_OWNED_SELINUX_VALUES as unknown as number[][])[2] as number[])[46] = 0x01,
+    ];
+    for (const attempt of attempts) {
+      expect(() => attempt()).toThrow();
+    }
+    const after = probes.map((probe) => isTransportOwnedSelinuxValue(probe));
+    expect(after).toEqual(before);
+    expect(after).toEqual([true, true, true, false, false, false]);
   });
 });
