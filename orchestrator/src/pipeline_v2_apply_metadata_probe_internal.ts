@@ -1,6 +1,7 @@
 import { type Stats } from "node:fs";
 import { dlopen, FFIType } from "bun:ffi";
 import { isErrnoException } from "./fs_checks.ts";
+import { isTransportOwnedSelinuxValue } from "./pipeline_v2_apply_selinux_policy_internal.ts";
 
 /**
  * The single metadata probe owner of the project apply preparation: one
@@ -20,7 +21,12 @@ import { isErrnoException } from "./fs_checks.ts";
  *   - more than one hard link on a touched regular file →
  *     `unsupported_metadata` (hardlink recreation is out of v1 scope);
  *   - any listed xattr (user/trusted/security/…) on a touched object or
- *     parent directory → `unsupported_metadata` (v1 preserves none);
+ *     parent directory → `unsupported_metadata` (v1 preserves none),
+ *     EXCEPT a `security.selinux` whose exact raw value equals one of
+ *     the measured transport-owned forms of the shared SELinux policy
+ *     owner (`pipeline_v2_apply_selinux_policy_internal.ts`); a selinux
+ *     value that cannot be read, is short, or is not exactly one of the
+ *     measured forms is refused;
  *   - a present POSIX ACL (`system.posix_acl_access`, and
  *     `system.posix_acl_default` on directories) → `unsupported_metadata`;
  *     a filesystem that reports xattr APIs as unsupported is treated as
@@ -56,6 +62,11 @@ export class MetadataProbeError extends Error {
 export interface MetadataProbeXattrRead {
   /** true when the named xattr exists; false for ENODATA/ENOTSUP/ENOSYS. */
   readonly present: boolean;
+  /**
+   * The exact raw value bytes when `present` is true (the full second
+   * `lgetxattr` read; a refused short read never yields a value).
+   */
+  readonly value: Uint8Array;
 }
 
 export interface MetadataProbeIo {
@@ -63,7 +74,7 @@ export interface MetadataProbeIo {
   readonly lstat: (path: string) => Promise<Stats>;
   /** `llistxattr` names; empty when the filesystem reports no support. */
   readonly listXattrs: (path: string) => Promise<string[]>;
-  /** `lgetxattr` presence probe; null means the attribute is absent. */
+  /** `lgetxattr` read; null means the attribute is absent. */
   readonly readXattr: (path: string, name: string) => Promise<MetadataProbeXattrRead | null>;
 }
 
@@ -137,6 +148,7 @@ function currentErrno(): number {
 }
 
 const posixAclAccessXattr = "system.posix_acl_access";
+const transportOwnedSelinuxXattr = "security.selinux";
 const posixAclDefaultXattr = "system.posix_acl_default";
 
 class RealMetadataProbeIo implements MetadataProbeIo {
@@ -179,6 +191,10 @@ class RealMetadataProbeIo implements MetadataProbeIo {
 
   async readXattr(path: string, name: string): Promise<MetadataProbeXattrRead | null> {
     const binding = metadataLibc();
+    // Full value read: the first call is the size query, the second the
+    // exact-length read. The second call must return exactly the
+    // announced size — a short read is a refusal, never zero-fill
+    // acceptance (permanent pin for both adapters).
     const size = Number(binding.lgetxattr(
       Buffer.from(`${path}\0`, "utf8"),
       Buffer.from(`${name}\0`, "utf8"),
@@ -198,10 +214,30 @@ class RealMetadataProbeIo implements MetadataProbeIo {
       }
       throw new MetadataProbeError("unsupported_metadata", "an extended attribute could not be inspected");
     }
+    if (size === 0) {
+      return { present: true, value: new Uint8Array(0) };
+    }
     if (size > MAX_XATTR_VALUE_BYTES) {
       throw new MetadataProbeError("unsupported_metadata", "an extended attribute is unexpectedly large");
     }
-    return { present: true };
+    const buffer = Buffer.alloc(size);
+    const read = Number(binding.lgetxattr(
+      Buffer.from(`${path}\0`, "utf8"),
+      Buffer.from(`${name}\0`, "utf8"),
+      buffer as unknown as Uint8Array,
+      size,
+    ));
+    if (read < 0) {
+      const errno = currentErrno();
+      if (errno === 2 /* ENOENT */) {
+        throw new MetadataProbeError("unreachable", "an object disappeared during the metadata probe");
+      }
+      throw new MetadataProbeError("unsupported_metadata", "an extended attribute could not be inspected");
+    }
+    if (read !== size) {
+      throw new MetadataProbeError("unsupported_metadata", "an extended attribute value read was shorter than announced");
+    }
+    return { present: true, value: buffer.subarray(0, read) };
   }
 }
 
@@ -282,8 +318,17 @@ export async function probeApplyObjectMetadata(
     throw new MetadataProbeError("unsupported_metadata", "a probed regular file has more than one hard link");
   }
   const names = await io.listXattrs(path);
-  if (names.length > 0) {
-    throw new MetadataProbeError("unsupported_metadata", "a probed object carries extended attributes");
+  for (const name of names) {
+    if (name !== transportOwnedSelinuxXattr) {
+      throw new MetadataProbeError("unsupported_metadata", "a probed object carries extended attributes");
+    }
+    const read = await io.readXattr(path, transportOwnedSelinuxXattr);
+    if (read === null || !read.present) {
+      throw new MetadataProbeError("unsupported_metadata", "a probed object carries an unreadable security.selinux value");
+    }
+    if (!isTransportOwnedSelinuxValue(read.value)) {
+      throw new MetadataProbeError("unsupported_metadata", "a probed object carries an unexpected security.selinux value");
+    }
   }
   const accessAcl = await io.readXattr(path, posixAclAccessXattr);
   if (accessAcl !== null && accessAcl.present) {

@@ -159,10 +159,10 @@ describe("metadata probe: policy through the per-call seam", () => {
       listXattrs: async () => xattrs,
       readXattr: async (_path: string, name: string) => {
         if (name === "system.posix_acl_access") {
-          return aclAccess ? { present: true } : null;
+          return aclAccess ? { present: true, value: new Uint8Array(0) } : null;
         }
         if (name === "system.posix_acl_default") {
-          return aclDefault ? { present: true } : null;
+          return aclDefault ? { present: true, value: new Uint8Array(0) } : null;
         }
         return null;
       },
@@ -191,10 +191,17 @@ describe("metadata probe: policy through the per-call seam", () => {
   });
 
   test("a listed xattr of any namespace is refused", async () => {
-    for (const name of ["user.note", "trusted.something", "security.selinux"]) {
+    for (const name of ["user.note", "trusted.something", "security.capability"]) {
       const refusal = await refusalOf(probeApplyObjectMetadata(seamIo(fakeStats({}), [name]), "/probed", "object"));
       expect(refusal.refusal).toBe("unsupported_metadata");
       expect(refusal.message).toBe("a probed object carries extended attributes");
+    }
+    // A listed security.selinux whose value cannot be read as present is
+    // refused under the transport-owned SELinux policy contract.
+    {
+      const refusal = await refusalOf(probeApplyObjectMetadata(seamIo(fakeStats({}), ["security.selinux"]), "/probed", "object"));
+      expect(refusal.refusal).toBe("unsupported_metadata");
+      expect(refusal.message).toBe("a probed object carries an unreadable security.selinux value");
     }
   });
 
@@ -259,5 +266,140 @@ describe("metadata probe environment", () => {
     }
     const refusal = await refusalOf(probeApplyObjectMetadata(realMetadataProbeIo, file, "object"));
     expect(refusal.refusal).toBe("unsupported_metadata");
+  });
+});
+
+describe("metadata probe: transport-owned SELinux policy", () => {
+  const bytesOf = (hex: string): Uint8Array => {
+    const out = new Uint8Array(hex.length / 2);
+    for (let index = 0; index < out.length; index += 1) {
+      out[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+    }
+    return out;
+  };
+
+  const SYSTEM_U_WORKSPACE = bytesOf(
+    "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f776f726b73706163655f743a733000",
+  );
+  const UNCONFINED_U_WORKSPACE = bytesOf(
+    "756e636f6e66696e65645f753a6f626a6563745f723a646f636b65725f68656c7065725f776f726b73706163655f743a733000",
+  );
+  const SYSTEM_U_RO_PROJECTION = bytesOf(
+    "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f726f5f70726f6a656374696f6e5f743a733000",
+  );
+
+  interface SelinuxStats {
+    isFile: () => boolean;
+    isDirectory: () => boolean;
+    isSymbolicLink: () => boolean;
+    isFIFO: () => boolean;
+    isSocket: () => boolean;
+    isBlockDevice: () => boolean;
+    isCharacterDevice: () => boolean;
+    mode: number;
+    uid: number;
+    gid: number;
+    nlink: number;
+  }
+
+  function selinuxStats(overrides: Partial<SelinuxStats>): SelinuxStats {
+    return {
+      isFile: () => true,
+      isDirectory: () => false,
+      isSymbolicLink: () => false,
+      isFIFO: () => false,
+      isSocket: () => false,
+      isBlockDevice: () => false,
+      isCharacterDevice: () => false,
+      mode: 0o600,
+      uid: process.getuid?.() ?? 1000,
+      gid: process.getgid?.() ?? 1000,
+      nlink: 1,
+      ...overrides,
+    };
+  }
+
+  function selinuxSeamIo(
+    stats: SelinuxStats,
+    names: string[],
+    values: Record<string, Uint8Array | null | Error>,
+  ): MetadataProbeIo {
+    return {
+      lstat: async () => stats as never,
+      listXattrs: async () => names,
+      readXattr: async (_path: string, name: string) => {
+        const entry = values[name];
+        if (entry instanceof Error) {
+          throw entry;
+        }
+        if (entry === null || entry === undefined) {
+          return null;
+        }
+        return { present: true, value: entry };
+      },
+    };
+  }
+
+  test("each measured transport-owned security.selinux form is accepted", async () => {
+    const measured = new Map<string, Uint8Array>([
+      ["system_u:object_r:docker_helper_workspace_t:s0", SYSTEM_U_WORKSPACE],
+      ["unconfined_u:object_r:docker_helper_workspace_t:s0", UNCONFINED_U_WORKSPACE],
+      ["system_u:object_r:docker_helper_ro_projection_t:s0", SYSTEM_U_RO_PROJECTION],
+    ]);
+    for (const [label, value] of measured) {
+      const io = selinuxSeamIo(selinuxStats({}), [
+        "security.selinux",
+      ], { "security.selinux": value });
+      await probeApplyObjectMetadata(io, "/probed", "object");
+      // The same policy applies to parent directories.
+      await probeApplyObjectMetadata(io, "/probed", "parent");
+    }
+  });
+
+  test("every unmeasured or foreign security.selinux value is refused", async () => {
+    const fourth = bytesOf(
+      "756e636f6e66696e65645f753a6f626a6563745f723a646f636b65725f68656c7065725f726f5f70726f6a656374696f6e5f743a733000",
+    );
+    const runtime = bytesOf(
+      "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f72756e74696d655f743a733000",
+    );
+    const categorized = bytesOf(
+      "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f776f726b73706163655f743a73303a63312c633200",
+    );
+    for (const value of [
+      fourth,
+      runtime,
+      categorized,
+      new Uint8Array(0),
+      SYSTEM_U_WORKSPACE.subarray(0, SYSTEM_U_WORKSPACE.length - 1),
+      new Uint8Array([0xff, 0xfe, 0x00]),
+    ]) {
+      const io = selinuxSeamIo(selinuxStats({ isFile: () => false, isDirectory: () => true, mode: 0o750 }), ["security.selinux"], { "security.selinux": value });
+      const refusal = await refusalOf(probeApplyObjectMetadata(io, "/probed", "object"));
+      expect(refusal.refusal).toBe("unsupported_metadata");
+      expect(refusal.message).toBe("a probed object carries an unexpected security.selinux value");
+    }
+  });
+
+  test("a security.selinux name that cannot be read as present is refused", async () => {
+    const listedButAbsent = selinuxSeamIo(selinuxStats({ isFile: () => false, isDirectory: () => true, mode: 0o750 }), ["security.selinux"], {});
+    const refusal = await refusalOf(probeApplyObjectMetadata(listedButAbsent, "/probed", "object"));
+    expect(refusal.refusal).toBe("unsupported_metadata");
+    expect(refusal.message).toBe("a probed object carries an unreadable security.selinux value");
+    const failingRead = selinuxSeamIo(selinuxStats({ isFile: () => false, isDirectory: () => true, mode: 0o750 }), ["security.selinux"], {
+      "security.selinux": new MetadataProbeError("unsupported_metadata", "an extended attribute could not be inspected"),
+    });
+    const failed = await refusalOf(probeApplyObjectMetadata(failingRead, "/probed", "object"));
+    expect(failed.refusal).toBe("unsupported_metadata");
+  });
+
+  test("any foreign extended attribute beside an allowed selinux value is still refused", async () => {
+    const io = selinuxSeamIo(selinuxStats({ isFile: () => false, isDirectory: () => true, mode: 0o750 }), ["security.selinux", "user.mime_type"], {
+      "security.selinux": SYSTEM_U_WORKSPACE,
+      "user.mime_type": bytesOf("746578742f706c61696e00"),
+    });
+    const refusal = await refusalOf(probeApplyObjectMetadata(io, "/probed", "object"));
+    expect(refusal.refusal).toBe("unsupported_metadata");
+    expect(refusal.message).toBe("a probed object carries extended attributes");
   });
 });

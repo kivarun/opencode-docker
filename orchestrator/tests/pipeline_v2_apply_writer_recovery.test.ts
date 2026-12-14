@@ -8,6 +8,7 @@
  * run-workspace or endpoint dependencies.
  */
 import { afterAll, describe, expect, test } from "bun:test";
+import { dlopen, FFIType } from "bun:ffi";
 import { lstat, readFile, rm, writeFile, mkdir, symlink } from "node:fs/promises";
 import { spawn } from "bun";
 import { join } from "node:path";
@@ -30,6 +31,8 @@ import { defaultPipelineStateIo, type PipelineStateIo } from "../src/run_snapsho
 import { realApplyFdOps } from "../src/pipeline_v2_apply_fd_internal.ts";
 import { isApplyCrashFault } from "../src/pipeline_v2_apply_crash_internal.ts";
 import { applyPreparedProjectCore } from "../src/pipeline_v2_project_apply_writer_internal.ts";
+import { gateApplyNodeMetadata } from "../src/pipeline_v2_apply_verify_internal.ts";
+import type { ApplyFdOps } from "../src/pipeline_v2_apply_fd_internal.ts";
 
 const ROOTS: string[] = [];
 afterAll(async () => {
@@ -894,5 +897,156 @@ describe("apply writer temp ownership: foreign-object proofs A-F", () => {
     const tempName = listing.find((name) => name.startsWith(".apply-tmp-"));
     expect(tempName).toBeDefined();
     expect(await (await import("node:fs/promises")).readlink(join(fixture.operatorProject, tempName!))).toBe("target.txt");
+  });
+});
+
+describe("apply writer recovery: fd-gate transport-owned SELinux policy", () => {
+  const bytesOf = (hex: string): Uint8Array => {
+    const out = new Uint8Array(hex.length / 2);
+    for (let index = 0; index < out.length; index += 1) {
+      out[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+    }
+    return out;
+  };
+  const SYSTEM_U_WORKSPACE = bytesOf(
+    "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f776f726b73706163655f743a733000",
+  );
+  const UNCONFINED_U_WORKSPACE = bytesOf(
+    "756e636f6e66696e65645f753a6f626a6563745f723a646f636b65725f68656c7065725f776f726b73706163655f743a733000",
+  );
+  const SYSTEM_U_RO_PROJECTION = bytesOf(
+    "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f726f5f70726f6a656374696f6e5f743a733000",
+  );
+
+  const euid = process.getuid?.() ?? 1000;
+  const egid = process.getgid?.() ?? 1000;
+  const groups = process.getgroups?.() ?? [];
+
+  const fileNode = {
+    kind: "regular_file" as const,
+    mode: 0o600,
+    byte_count: 1,
+    sha256: "aa".repeat(32),
+    nlink: 1,
+    uid: euid,
+    gid: groups.includes(egid) ? egid : egid,
+  };
+  const dirNode = { kind: "directory" as const, mode: 0o750, uid: euid, gid: egid };
+
+  const readErrno = (): number => {
+    const lib = dlopen("libc.so.6", {
+      __errno_location: { args: [], returns: FFIType.ptr },
+      memcpy: { args: [FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.ptr },
+    });
+    const symbols = lib.symbols as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const location = symbols["__errno_location"]!();
+    const buffer = new Uint8Array(8);
+    symbols["memcpy"]!(buffer as unknown as never, location, 4);
+    return new DataView(buffer.buffer).getInt32(0, true);
+  };
+
+  function selinuxFdOps(names: string[], values: Record<string, Uint8Array | Error | null>): ApplyFdOps {
+    const listBytes = names.reduce((total, name) => total + name.length + 1, 0);
+    return {
+      flistxattr: (_fd: number, buf: Buffer, size: number) => {
+        if (buf.length === 0) {
+          return BigInt(listBytes);
+        }
+        const encoded = Buffer.concat(names.map((name) => Buffer.from(`${name}\0`, "utf8")));
+        encoded.copy(buf, 0, 0, Math.min(encoded.length, size));
+        return BigInt(Math.min(encoded.length, size));
+      },
+      fgetxattr: (fd: number, name: Buffer, buf: Buffer, size: number) => {
+        const key = name.toString("utf8").replace(/\0$/, "");
+        const entry = values[key];
+        if (entry instanceof Error) {
+          setLibcErrno(61);
+          return -1n;
+        }
+        if (entry === null || entry === undefined) {
+          setLibcErrno(61);
+          return -1n;
+        }
+        if (buf.length === 0) {
+          return BigInt(entry.length);
+        }
+        const copied = Buffer.from(entry).copy(buf, 0, 0, Math.min(entry.length, size));
+        return BigInt(copied);
+      },
+      errno: () => readErrno(),
+    } as unknown as ApplyFdOps;
+  }
+
+  const mismatchFdOps = (names: string[], value: Uint8Array): ApplyFdOps => {
+    const base = selinuxFdOps(names, { "security.selinux": value });
+    const patched = base as unknown as Record<string, unknown>;
+    patched.fgetxattr = (_fd: number, name: Buffer, buf: Buffer, size: number) => {
+      if (buf.length === 0) {
+        return BigInt(value.length);
+      }
+      // A short second read: fewer bytes than the announced size.
+      Buffer.from(value.subarray(0, Math.max(1, value.length - 1))).copy(buf);
+      return BigInt(Math.max(1, value.length - 1));
+    };
+    return base;
+  };
+
+  test("each measured transport-owned security.selinux form passes the fd gate", () => {
+    for (const value of [SYSTEM_U_WORKSPACE, UNCONFINED_U_WORKSPACE, SYSTEM_U_RO_PROJECTION]) {
+      const fdOps = selinuxFdOps(["security.selinux"], { "security.selinux": value });
+      gateApplyNodeMetadata(fdOps, fileNode, 7, true);
+      gateApplyNodeMetadata(fdOps, dirNode, 7, true);
+    }
+  });
+
+  test("every unmeasured or foreign security.selinux value is refused by the fd gate", () => {
+    const fourth = bytesOf(
+      "756e636f6e66696e65645f753a6f626a6563745f723a646f636b65725f68656c7065725f726f5f70726f6a656374696f6e5f743a733000",
+    );
+    const runtime = bytesOf(
+      "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f72756e74696d655f743a733000",
+    );
+    const categorized = bytesOf(
+      "73797374656d5f753a6f626a6563745f723a646f636b65725f68656c7065725f776f726b73706163655f743a73303a63312c633200",
+    );
+    for (const value of [
+      fourth,
+      runtime,
+      categorized,
+      new Uint8Array(0),
+      SYSTEM_U_WORKSPACE.subarray(0, SYSTEM_U_WORKSPACE.length - 1),
+      new Uint8Array([0xff, 0xfe, 0x00]),
+    ]) {
+      const fdOps = selinuxFdOps(["security.selinux"], { "security.selinux": value });
+      expect(() => gateApplyNodeMetadata(fdOps, fileNode, 7, true)).toThrow(
+        "an observed project object carries an unexpected security.selinux value",
+      );
+    }
+  });
+
+  test("a listed security.selinux value that cannot be read or is short is refused", () => {
+    const unreadable = selinuxFdOps(["security.selinux"], {});
+    expect(() => gateApplyNodeMetadata(unreadable, fileNode, 7, true)).toThrow(
+      "an observed project object carries an unreadable security.selinux value",
+    );
+    const short = mismatchFdOps(["security.selinux"], SYSTEM_U_WORKSPACE);
+    expect(() => gateApplyNodeMetadata(short, fileNode, 7, true)).toThrow(
+      "an observed project object carries a short security.selinux value",
+    );
+  });
+
+  test("any foreign extended attribute beside an allowed selinux value is still refused", () => {
+    const fdOps = selinuxFdOps(["security.selinux", "user.mime_type"], {
+      "security.selinux": SYSTEM_U_WORKSPACE,
+      "user.mime_type": bytesOf("746578742f706c61696e00"),
+    });
+    expect(() => gateApplyNodeMetadata(fdOps, fileNode, 7, true)).toThrow(
+      "an observed project object carries extended attributes",
+    );
+  });
+
+  test("an O_PATH symlink observation still skips the xattr gate", () => {
+    const fdOps = selinuxFdOps(["security.selinux"], { "security.selinux": SYSTEM_U_WORKSPACE });
+    gateApplyNodeMetadata(fdOps, { kind: "symlink", target: "a", uid: euid, gid: egid }, null, true);
   });
 });

@@ -23,6 +23,7 @@ import {
 } from "./pipeline_v2_apply_fd_internal.ts";
 import type { PipelineV2ApplyNode, PipelineV2ApplyPlan, PipelineV2ApplyPlanStep } from "./pipeline_v2_apply_plan_internal.ts";
 import { deepFreezeValue } from "./pipeline_v2_freeze_internal.ts";
+import { isTransportOwnedSelinuxValue } from "./pipeline_v2_apply_selinux_policy_internal.ts";
 
 /**
  * The verification owner of the project apply filesystem writer: every
@@ -114,6 +115,8 @@ export type ApplyObservedPath =
 
 const DIGEST_CHUNK_BYTES = 128 * 1024;
 const MAX_XATTR_LIST_BYTES = 64 * 1024;
+const MAX_XATTR_VALUE_BYTES = 64 * 1024;
+const transportOwnedSelinuxXattr = "security.selinux";
 const DIRENT_BATCH_BYTES = 8192;
 
 function hashFd(fdOps: ApplyFdOps, fd: number, byteCount: number): string {
@@ -164,6 +167,39 @@ function fdXattrNames(fd: number, fdOps: ApplyFdOps): string[] {
 }
 
 /**
+ * The fd twin of the probe's full value read: the first call is the
+ * size query, the second the exact-length read. The second call must
+ * return exactly the announced size — a short read is a refusal, never
+ * zero-fill acceptance (permanent pin for both adapters).
+ */
+function fdXattrValue(fd: number, name: string, fdOps: ApplyFdOps): Uint8Array {
+  const nameBuffer = Buffer.from(`${name}\0`, "utf8");
+  const size = Number(fdOps.fgetxattr(fd, nameBuffer, Buffer.alloc(0), 0));
+  if (size < 0) {
+    const errno = fdOps.errno();
+    if (errno === FD_ENODATA || errno === FD_ENOTSUP || errno === FD_ENOSYS) {
+      throw applyUnsupportedMetadata("an observed project object carries an unreadable security.selinux value");
+    }
+    throw applyUnsupportedMetadata("an observed project object carries an unreadable security.selinux value");
+  }
+  if (size === 0) {
+    return new Uint8Array(0);
+  }
+  if (size > MAX_XATTR_VALUE_BYTES) {
+    throw applyUnsupportedMetadata("an observed project object carries an unexpectedly large security.selinux value");
+  }
+  const buffer = Buffer.alloc(size);
+  const read = Number(fdOps.fgetxattr(fd, nameBuffer, buffer, size));
+  if (read < 0) {
+    throw applyUnsupportedMetadata("an observed project object carries an unreadable security.selinux value");
+  }
+  if (read !== size) {
+    throw applyUnsupportedMetadata("an observed project object carries a short security.selinux value");
+  }
+  return buffer.subarray(0, read);
+}
+
+/**
  * The fd-based twin of the preparation metadata probe: the exact v1
  * policy over one observed node. The caller holds the descriptor the
  * snapshot was taken from; the check is strictly read-only.
@@ -198,8 +234,15 @@ export function gateApplyNodeMetadata(
     // contract and are not re-checked by the writer.
     return;
   }
-  if (fdXattrNames(fd, fdOps).length > 0) {
-    throw applyUnsupportedMetadata("an observed project object carries extended attributes");
+  const names = fdXattrNames(fd, fdOps);
+  for (const name of names) {
+    if (name !== transportOwnedSelinuxXattr) {
+      throw applyUnsupportedMetadata("an observed project object carries extended attributes");
+    }
+    const value = fdXattrValue(fd, name, fdOps);
+    if (!isTransportOwnedSelinuxValue(value)) {
+      throw applyUnsupportedMetadata("an observed project object carries an unexpected security.selinux value");
+    }
   }
 }
 

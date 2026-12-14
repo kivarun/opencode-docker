@@ -8,7 +8,7 @@ import { dlopen, FFIType } from "bun:ffi";
  * `__errno_location` + `memcpy` discipline the run mutation lock and the
  * metadata probe prove) exposing exactly the operations the writer needs
  * — `openat`, `mkdirat`, `unlinkat`, `symlinkat`, `renameat2`,
- * `readlinkat`, `flistxattr`, `fstatvfs`, `faccessat` and the raw
+ * `readlinkat`, `flistxattr`, `fgetxattr`, `fstatvfs`, `faccessat` and the raw
  * `getdents64` syscall — plus the fd-based Node primitives (fstat, read,
  * write, fchmod, fsync, close) the writer drives over raw descriptors.
  *
@@ -105,6 +105,7 @@ interface LibcFdBinding {
   renameat(olddirfd: number, oldpath: Buffer, newdirfd: number, newpath: Buffer): number;
   readlinkat(dirfd: number, path: Buffer, buf: Buffer, size: number): bigint;
   flistxattr(fd: number, buf: Buffer, size: number): bigint;
+  fgetxattr(fd: number, name: Buffer, buf: Buffer, size: number): bigint;
   fstatvfs(fd: number, buf: Buffer): number;
   faccessat(dirfd: number, path: Buffer, mode: number, flags: number): number;
   syscall(number: bigint, arg2: number, arg3: Buffer, arg4: number): bigint;
@@ -127,6 +128,7 @@ function fdLibc(): LibcFdBinding {
   renameat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
     readlinkat: { args: [FFIType.i32, FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
     flistxattr: { args: [FFIType.i32, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
+    fgetxattr: { args: [FFIType.i32, FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
     fstatvfs: { args: [FFIType.i32, FFIType.ptr], returns: FFIType.i32 },
     faccessat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
     syscall: { args: [FFIType.u64, FFIType.i32, FFIType.ptr, FFIType.u64], returns: FFIType.i64 },
@@ -154,6 +156,7 @@ function fdLibc(): LibcFdBinding {
         "renameat",
         "readlinkat",
         "flistxattr",
+        "fgetxattr",
         "fstatvfs",
         "faccessat",
         "syscall",
@@ -174,6 +177,7 @@ function fdLibc(): LibcFdBinding {
         renameat: record["renameat"] as LibcFdBinding["renameat"],
         readlinkat: record["readlinkat"] as LibcFdBinding["readlinkat"],
         flistxattr: record["flistxattr"] as LibcFdBinding["flistxattr"],
+        fgetxattr: record["fgetxattr"] as LibcFdBinding["fgetxattr"],
         fstatvfs: record["fstatvfs"] as LibcFdBinding["fstatvfs"],
         faccessat: record["faccessat"] as LibcFdBinding["faccessat"],
         syscall: record["syscall"] as LibcFdBinding["syscall"],
@@ -206,6 +210,8 @@ export interface ApplyFdOps {
   readonly readlinkat: (dirfd: number, name: Buffer, buf: Buffer, size: number) => bigint;
   /** Returns the xattr list size (BigInt) or -1. */
   readonly flistxattr: (fd: number, buf: Buffer, size: number) => bigint;
+  /** Returns the named xattr value size (BigInt) or -1. */
+  readonly fgetxattr: (fd: number, name: Buffer, buf: Buffer, size: number) => bigint;
   /** Writes the raw `struct statvfs`; returns 0 or -1. */
   readonly fstatvfs: (fd: number, buf: Buffer) => number;
   /** Returns 0 (allowed) or -1. */
@@ -251,6 +257,7 @@ function buildRealApplyFdOps(): ApplyFdOps {
     renameat: (olddirfd, oldName, newdirfd, newName) => lazy().renameat(olddirfd, oldName, newdirfd, newName),
     readlinkat: (dirfd, name, buf, size) => lazy().readlinkat(dirfd, name, buf, size),
     flistxattr: (fd, buf, size) => lazy().flistxattr(fd, buf, size),
+    fgetxattr: (fd, name, buf, size) => lazy().fgetxattr(fd, name, buf, size),
     fstatvfs: (fd, buf) => lazy().fstatvfs(fd, buf),
     faccessat: (dirfd, name, mode, flags) => lazy().faccessat(dirfd, name, mode, flags),
     getdents64: (fd, buf, size) => lazy().syscall(getdentsNumber, fd, buf, size),

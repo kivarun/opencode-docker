@@ -12,7 +12,7 @@ import { parsePipelineV2RunState, type PipelineV2RunState } from "../src/pipelin
 import { realImmutableDocumentIo, type ImmutableDocumentIo } from "../src/pipeline_v2_immutable_document_store_internal.ts";
 import { defaultPipelineStateIo, type PipelineStateIo } from "../src/pipeline_state_store.ts";
 import { realProjectFileStreamIo, type ProjectFileStreamIo } from "../src/pipeline_v2_project_stream_internal.ts";
-import { realMetadataProbeIo, type MetadataProbeIo } from "../src/pipeline_v2_apply_metadata_probe_internal.ts";
+import { realMetadataProbeIo, type MetadataProbeIo, type MetadataProbeXattrRead } from "../src/pipeline_v2_apply_metadata_probe_internal.ts";
 import { dlopen, FFIType } from "bun:ffi";
 import { realApplyFdOps, type ApplyFdOps } from "../src/pipeline_v2_apply_fd_internal.ts";
 import { applyCrashFault } from "../src/pipeline_v2_apply_crash_internal.ts";
@@ -566,14 +566,14 @@ export interface FaultProbeIo {
   readonly io: MetadataProbeIo;
   setLstatOverride: (fn: ((path: string) => Promise<unknown>) | null) => void;
   setXattrOverride: (fn: ((path: string) => Promise<string[]>) | null) => void;
-  setAclOverride: (fn: ((path: string, name: string) => Promise<{ present: boolean } | null>) | null) => void;
+  setAclOverride: (fn: ((path: string, name: string) => Promise<MetadataProbeXattrRead | null>) | null) => void;
 }
 
 /** Injection seam over the real metadata probe for ownership/ACL fixtures. */
 export function faultProbeIo(): FaultProbeIo {
   let lstatOverride: ((path: string) => Promise<unknown>) | null = null;
   let xattrOverride: ((path: string) => Promise<string[]>) | null = null;
-  let aclOverride: ((path: string, name: string) => Promise<{ present: boolean } | null>) | null = null;
+  let aclOverride: ((path: string, name: string) => Promise<MetadataProbeXattrRead | null>) | null = null;
   const io: MetadataProbeIo = {
     lstat: async (path) => {
       if (lstatOverride !== null) {
@@ -624,6 +624,7 @@ export type FdFaultOp =
   | "renameat"
   | "readlinkat"
   | "flistxattr"
+  | "fgetxattr"
   | "fstatvfs"
   | "faccessat"
   | "getdents64"
@@ -674,6 +675,7 @@ export function faultFdOps(): FaultFdOps {
     renameat: wrap("renameat", (a, b, c, d) => realApplyFdOps.renameat(a, b, c, d)),
     readlinkat: wrap("readlinkat", (a, b, c, d) => realApplyFdOps.readlinkat(a, b, c, d)),
     flistxattr: wrap("flistxattr", (a, b, c) => realApplyFdOps.flistxattr(a, b, c)),
+    fgetxattr: wrap("fgetxattr", (a, b, c, d) => realApplyFdOps.fgetxattr(a, b, c, d)),
     fstatvfs: wrap("fstatvfs", (a, b) => realApplyFdOps.fstatvfs(a, b)),
     faccessat: wrap("faccessat", (a, b, c, d) => realApplyFdOps.faccessat(a, b, c, d)),
     getdents64: wrap("getdents64", (a, b, c) => realApplyFdOps.getdents64(a, b, c)),
