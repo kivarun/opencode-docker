@@ -855,6 +855,7 @@ describe("writer integration: transport-owned SELinux policy", () => {
     });
     const foreign = WORKSPACE_VALUE.slice();
     foreign[13] = foreign[13] === 0x63 ? 0x64 : 0x63;
+    const before = await fingerprintTree(fixture.operatorProject);
     const result = await applyPreparedProjectCore(
       {
         applyStoreRoot: fixture.applyStoreRoot,
@@ -868,5 +869,6 @@ describe("writer integration: transport-owned SELinux policy", () => {
     if (!result.ok) {
       expect(result.reason).toBe("unsupported_metadata");
     }
+    expect(await fingerprintTree(fixture.operatorProject)).toEqual(before);
   });
 });

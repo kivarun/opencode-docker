@@ -86,6 +86,7 @@ describe("metadata probe: two-call value read discipline", () => {
       [95, "absent"],
       [38, "absent"],
       [2, "unreachable"],
+      [34, "unreadable"],
       [13, "unreadable"],
       [1, "unreadable"],
       [5, "unreadable"],
@@ -98,6 +99,9 @@ describe("metadata probe: two-call value read discipline", () => {
   test("a second-call failure never becomes an allowed absence", () => {
     for (const [code, expected] of [
       [61, "unreadable"],
+      [95, "unreadable"],
+      [38, "unreadable"],
+      [34, "unreadable"],
       [5, "unreadable"],
       [2, "unreachable"],
     ] as const) {
