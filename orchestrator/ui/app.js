@@ -6506,6 +6506,9 @@ export function applyIdentityPage(state, page, requestedAfter) {
   if (!isLifecycleHistoryState(state) || !isRecord(page) || page["kind"] !== "identity") {
     throw new UiContractError("invalid_state");
   }
+  if (page["runId"] !== state["runId"]) {
+    throw new UiContractError("unexpected_run");
+  }
   if (page["revision"] !== state["pin"]) {
     throw new UiContractError("stale_page");
   }
@@ -6520,6 +6523,9 @@ export function applyIdentityPage(state, page, requestedAfter) {
 export function applyBindingsPage(state, page, requestedAfter) {
   if (!isLifecycleHistoryState(state) || !isRecord(page) || page["kind"] !== "execution_bindings") {
     throw new UiContractError("invalid_state");
+  }
+  if (page["runId"] !== state["runId"]) {
+    throw new UiContractError("unexpected_run");
   }
   if (page["revision"] !== state["pin"]) {
     throw new UiContractError("stale_page");
@@ -6618,18 +6624,98 @@ function emptyCluster() {
 }
 
 /**
+ * The completed-stream structural integrity pass (r2.1 §4): duplicate
+ * execution indexes, duplicate binding indexes, orphan binding records
+ * and the choice-map audit (duplicate generation indexes and duplicate
+ * (generation, iteration) pairs) — each a typed contract error, checked
+ * in this fixed order before any placement runs.
+ */
+function lifecycleStreamIntegrityError(state) {
+  const executionIndexes = new Set();
+  for (const record of state["identity"]["records"]) {
+    if (record.record !== "execution_agent" && record.record !== "execution_decision") {
+      continue;
+    }
+    if (executionIndexes.has(record.index)) {
+      return "duplicate_execution";
+    }
+    executionIndexes.add(record.index);
+  }
+  const bindingIndexes = new Set();
+  for (const record of state["bindings"]["records"]) {
+    if (bindingIndexes.has(record.executionIndex)) {
+      return "duplicate_binding";
+    }
+    bindingIndexes.add(record.executionIndex);
+    if (!executionIndexes.has(record.executionIndex)) {
+      return "orphan_binding_record";
+    }
+  }
+  const generationIndexes = new Set();
+  const iterationPairs = new Set();
+  for (const record of state["identity"]["records"]) {
+    if (record.record === "generation") {
+      if (generationIndexes.has(record.index)) {
+        return "duplicate_generation";
+      }
+      generationIndexes.add(record.index);
+    } else if (record.record === "iteration") {
+      const pair = `${record.generationIndex}:${record.index}`;
+      if (iterationPairs.has(pair)) {
+        return "duplicate_iteration_pair";
+      }
+      iterationPairs.add(pair);
+    }
+  }
+  return null;
+}
+
+/**
+ * The completed-stream grant attribution pass (r2.1 §4.4): every
+ * iteration closed by `grant` must resolve exactly one matching grant
+ * record of its own generation and closure wait — zero matches are
+ * `grant_unresolved`, more than one are `grant_ambiguous`.
+ */
+function lifecycleGrantIntegrityError(raw) {
+  for (const card of raw.generations) {
+    for (const iteration of card.iterations) {
+      if (iteration.closed === null || iteration.closed.by !== "grant") {
+        continue;
+      }
+      let matches = 0;
+      for (const grant of raw.grantList) {
+        if (grant.generationIndex === card.generation.index && grant.waitIndex === iteration.closed.waitIndex) {
+          matches += 1;
+        }
+      }
+      if (matches === 0) {
+        return "grant_unresolved";
+      }
+      if (matches > 1) {
+        return "grant_ambiguous";
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * The one derivation of the rendered view. `terminal` (true for a
  * succeeded or failed applied inspect) gates the historical
  * interventions group; the placed/unplaced relationship errors are
  * typed contract failures when both streams are complete, and
- * `not loaded yet` placeholders while any stream is partial.
+ * `not loaded yet` placeholders while any stream is partial. Every
+ * branch carries the authoritative run id and revision pin it was
+ * derived from.
  */
 export function deriveLifecycleHistory(state, terminal) {
   if (!isLifecycleHistoryState(state)) {
     throw new UiContractError("invalid_state");
   }
+  const basis = { runId: state["runId"], revision: state["pin"] };
   if (state["error"] !== null) {
     return Object.freeze({
+      ...basis,
       complete: false,
       generations: Object.freeze([]),
       unplacedExecutions: Object.freeze([]),
@@ -6642,6 +6728,7 @@ export function deriveLifecycleHistory(state, terminal) {
   const raw = lifecycleHistoryRawView(state);
   if (raw.error !== undefined) {
     return Object.freeze({
+      ...basis,
       complete: false,
       generations: Object.freeze([]),
       unplacedExecutions: Object.freeze([]),
@@ -6649,6 +6736,20 @@ export function deriveLifecycleHistory(state, terminal) {
       grants: Object.freeze([]),
       error: Object.freeze(raw.error),
     });
+  }
+  if (complete) {
+    const integrity = lifecycleStreamIntegrityError(state);
+    if (integrity !== null) {
+      return Object.freeze({
+        ...basis,
+        complete: false,
+        generations: Object.freeze([]),
+        unplacedExecutions: Object.freeze([]),
+        historical: null,
+        grants: Object.freeze([]),
+        error: Object.freeze({ layer: "contract", reason: integrity }),
+      });
+    }
   }
   const unplaced = [];
   const orphanBindings = [];
@@ -6660,6 +6761,7 @@ export function deriveLifecycleHistory(state, terminal) {
   }
   if (complete && orphanBindings.length > 0) {
     return Object.freeze({
+      ...basis,
       complete: false,
       generations: Object.freeze([]),
       unplacedExecutions: Object.freeze([]),
@@ -6667,6 +6769,20 @@ export function deriveLifecycleHistory(state, terminal) {
       grants: Object.freeze([]),
       error: Object.freeze({ layer: "contract", reason: orphanBindings[0] }),
     });
+  }
+  if (complete) {
+    const grantError = lifecycleGrantIntegrityError(raw);
+    if (grantError !== null) {
+      return Object.freeze({
+        ...basis,
+        complete: false,
+        generations: Object.freeze([]),
+        unplacedExecutions: Object.freeze([]),
+        historical: null,
+        grants: Object.freeze([]),
+        error: Object.freeze({ layer: "contract", reason: grantError }),
+      });
+    }
   }
   const grantsByGeneration = new Map();
   for (const grant of raw.grantList) {
@@ -6699,6 +6815,7 @@ export function deriveLifecycleHistory(state, terminal) {
     });
   }
   return Object.freeze({
+    ...basis,
     complete,
     generations,
     unplacedExecutions: Object.freeze(unplaced),
@@ -6719,6 +6836,27 @@ function placeExecution(execution, raw, index, unplaced, orphanBindings, complet
     unplaced.push(executionView(execution, undefined, cluster));
     return;
   }
+  if (complete) {
+    // the completed-stream role/index coherence (r2.1 §4.2): a binding
+    // iteration always names a generation, a stage execution carries a
+    // non-null iteration in BOTH records, a planning/control execution
+    // carries null in BOTH records, and the two records must agree
+    if (binding.generationIndex === null && binding.iterationIndex !== null) {
+      orphanBindings.push("role_index_disagreement");
+      return;
+    }
+    const role = execution.executionRole;
+    const identityIteration = execution.iterationIndex;
+    if (role === "stage") {
+      if (identityIteration === null || binding.iterationIndex === null) {
+        orphanBindings.push("role_index_disagreement");
+        return;
+      }
+    } else if (identityIteration !== null || binding.iterationIndex !== null) {
+      orphanBindings.push("role_index_disagreement");
+      return;
+    }
+  }
   if (binding.generationIndex === null) {
     unplaced.push(executionView(execution, binding, cluster));
     return;
@@ -6727,16 +6865,192 @@ function placeExecution(execution, raw, index, unplaced, orphanBindings, complet
   if (card === undefined) {
     if (complete) {
       orphanBindings.push("unresolved_generation");
+    }
+    unplaced.push(executionView(execution, binding, cluster));
+    return;
+  }
+  if (complete && binding.iterationIndex !== null) {
+    const iteration = card.iterations.find((entry) => entry.index === binding.iterationIndex);
+    if (iteration === undefined) {
+      orphanBindings.push("unknown_pair");
       unplaced.push(executionView(execution, binding, cluster));
       return;
     }
-    unplaced.push(executionView(execution, binding, cluster));
+  }
+  if (complete && execution.iterationIndex !== binding.iterationIndex) {
+    orphanBindings.push("role_index_disagreement");
     return;
   }
   if (card.executions === undefined) {
     card.executions = [];
   }
   card.executions.push(executionView(execution, binding, cluster));
+}
+
+/**
+ * The S5 comparison selection owner (r2.1 §2): the single owner of the
+ * draft/applied distinction of the iteration comparison. Drafts are
+ * validated on change (never on read); an Apply records the structured
+ * selection together with the applied inspect pin; every invalidation
+ * (run switch, revision change, stream failure, explicit reload) goes
+ * through `retire()`.
+ */
+export function createCompareSelectionOwner() {
+  let selection = null;
+  const expectPair = (value) => {
+    if (
+      !isRecord(value) ||
+      typeof value["generation"] !== "number" ||
+      !Number.isSafeInteger(value["generation"]) ||
+      value["generation"] < 1 ||
+      typeof value["iteration"] !== "number" ||
+      !Number.isSafeInteger(value["iteration"]) ||
+      value["iteration"] < 1
+    ) {
+      throw new UiContractError("invalid_shape");
+    }
+    return Object.freeze({ generation: value["generation"], iteration: value["iteration"] });
+  };
+  return Object.freeze({
+    selection() {
+      return selection;
+    },
+    selectedRunId() {
+      return selection === null ? null : selection.runId;
+    },
+    apply(next) {
+      if (!isRecord(next) || typeof next["runId"] !== "string" || !isSafeId(next["runId"])) {
+        throw new UiContractError("invalid_shape");
+      }
+      if (typeof next["revision"] !== "number" || !Number.isSafeInteger(next["revision"]) || next["revision"] < 1) {
+        throw new UiContractError("invalid_shape");
+      }
+      selection = Object.freeze({
+        runId: next["runId"],
+        revision: next["revision"],
+        a: expectPair(next["a"]),
+        b: expectPair(next["b"]),
+      });
+    },
+    retire() {
+      selection = null;
+    },
+    validateDraft(draft, choiceMap) {
+      const keyA = isRecord(draft) && typeof draft["a"] === "string" && draft["a"] !== "" ? draft["a"] : null;
+      const keyB = isRecord(draft) && typeof draft["b"] === "string" && draft["b"] !== "" ? draft["b"] : null;
+      if (keyA === null || keyB === null) {
+        return Object.freeze({ ok: false, reason: "incomplete" });
+      }
+      const entryA = isRecord(choiceMap) ? choiceMap[keyA] : undefined;
+      const entryB = isRecord(choiceMap) ? choiceMap[keyB] : undefined;
+      if (!isRecord(entryA) || !isRecord(entryB)) {
+        throw new UiContractError("unknown_pair");
+      }
+      if (keyA === keyB) {
+        throw new UiContractError("same_pair");
+      }
+      if (entryA["templateId"] !== entryB["templateId"]) {
+        throw new UiContractError("template_mismatch");
+      }
+      return Object.freeze({ ok: true });
+    },
+    agrees(runId) {
+      return selection !== null && selection.runId === runId;
+    },
+  });
+}
+
+function deepFreezeComparison(value) {
+  if (value !== null && typeof value === "object") {
+    for (const key of Object.keys(value)) {
+      deepFreezeComparison(value[key]);
+    }
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/**
+ * The S5 comparison derivation (r2.1 §4/§6.2): both selected iterations
+ * resolved against one derived lifecycle view, with the per-side task
+ * membership, decision outcomes and grant attribution. Refusals are
+ * typed (`pin_disagreement`, `unknown_pair`, `same_pair`,
+ * `template_mismatch`, or the derivation basis's own contract reason);
+ * the result is deterministic and deep-frozen.
+ */
+export function deriveIterationComparison(derived, selection) {
+  if (!isRecord(derived) || !isRecord(selection)) {
+    throw new UiContractError("pin_disagreement");
+  }
+  if (derived["error"] !== null && derived["error"] !== undefined) {
+    throw new UiContractError(derived["error"]["reason"] ?? "invalid_shape");
+  }
+  if (selection["runId"] !== derived["runId"] || selection["revision"] !== derived["revision"]) {
+    throw new UiContractError("pin_disagreement");
+  }
+  const cardFor = (generationIndex) =>
+    derived["generations"].find((entry) => entry.generation.index === generationIndex) ?? null;
+  const side = (pair) => {
+    if (!isRecord(pair) || typeof pair["generation"] !== "number" || typeof pair["iteration"] !== "number") {
+      throw new UiContractError("unknown_pair");
+    }
+    const card = cardFor(pair["generation"]);
+    if (card === null) {
+      throw new UiContractError("unknown_pair");
+    }
+    const iteration = card.iterations.find((entry) => entry.index === pair["iteration"]);
+    if (iteration === undefined) {
+      throw new UiContractError("unknown_pair");
+    }
+    const executions = card.executions
+      .filter((view) => view.binding !== null && view.binding.iterationIndex === pair["iteration"])
+      .sort((left, right) => left.record.index - right.record.index);
+    const tasks = [];
+    const taskSeen = new Set();
+    const decisionOutcomes = [];
+    for (const view of executions) {
+      const stageTask = view.record.stageTask;
+      if (stageTask !== undefined && stageTask !== null && !taskSeen.has(`${stageTask.taskId}:${stageTask.taskRevision}`)) {
+        taskSeen.add(`${stageTask.taskId}:${stageTask.taskRevision}`);
+        tasks.push({ taskId: stageTask.taskId, taskRevision: stageTask.taskRevision });
+      }
+      if (view.record.record === "execution_decision") {
+        decisionOutcomes.push(
+          view.record.result !== null && view.record.result.status === "selected" ? view.record.result.outcome : null,
+        );
+      }
+    }
+    const grants = [];
+    if (iteration.closed !== null && iteration.closed.by === "grant") {
+      for (const grant of card.grants) {
+        if (grant.generationIndex === card.generation.index && grant.waitIndex === iteration.closed.waitIndex) {
+          grants.push({ additionalIterations: grant.additionalIterations });
+        }
+      }
+    }
+    return {
+      generationIndex: pair["generation"],
+      iterationIndex: pair["iteration"],
+      tasks,
+      decisionOutcomes,
+      grants,
+    };
+  };
+  const sideA = side(selection["a"]);
+  const sideB = side(selection["b"]);
+  if (sideA.generationIndex === sideB.generationIndex && sideA.iterationIndex === sideB.iterationIndex) {
+    throw new UiContractError("same_pair");
+  }
+  const cardA = cardFor(sideA.generationIndex);
+  const cardB = cardFor(sideB.generationIndex);
+  if (cardA.generation.templateId !== cardB.generation.templateId) {
+    throw new UiContractError("template_mismatch");
+  }
+  return deepFreezeComparison({
+    a: sideA,
+    b: sideB,
+    samePlanRevision: cardA.generation.planSha256 === cardB.generation.planSha256,
+  });
 }
 
 /**
@@ -10235,6 +10549,7 @@ function inspectRun(runId) {
   }
   setStatus(`Inspecting run ${runId}…`);
   applySchedulerEffect(scheduler.runSelected(runId));
+  const previousSelectedRun = selectedRunId;
   selectedRunId = runId;
   // selecting another run destroys any open confirmation before the
   // GET response arrives (the state destroy, never only a DOM removal)
@@ -10243,6 +10558,14 @@ function inspectRun(runId) {
   // capability card: the binding gate of the renderer clears a card
   // whose state.runId no longer matches the selected run
   renderProjectApplyIfSelected();
+  // the run switch retires the iteration comparison synchronously
+  // (r2.1 §1 I1): the selection owner is retired and the compare
+  // surface is cleared before any fetch of the new run — the viewer
+  // and its in-flight stream requests are never touched here
+  if (runId !== previousSelectedRun) {
+    compareOwner.retire();
+    renderComparePlaceholder();
+  }
   applySchedulerEffect(scheduler.takeOverInspect(runId));
   document.getElementById("detail-run-id").textContent = `Run ${runId}`;
   document.getElementById("inspect-selected").hidden = false;
@@ -10948,6 +11271,11 @@ function resetLifecycleHistoryDom() {
   document.getElementById("lh-identity-load-more").hidden = true;
   document.getElementById("lh-bindings-load-more").hidden = true;
   document.getElementById("lh-reload").hidden = true;
+  // the run-change reset also clears the compare surface (r2.1 §1 I5):
+  // the selectors come back empty, Apply stays disabled and the
+  // applied selection is retired (the retention prohibition)
+  compareOwner.retire();
+  renderComparePlaceholder();
 }
 
 /** The section of the selected run: the viewer lives for the whole page
@@ -11693,62 +12021,226 @@ function renderGenerationCard(card, parent) {
   parent.appendChild(node);
 }
 
-function renderCompare(container, cardA, cardB) {
+/** The module-level selection owner of the iteration comparison
+ * (r2.1 §2): one owner, three entry layers (draft validation on
+ * change, the Apply record, the retirement invalidations). */
+const compareOwner = createCompareSelectionOwner();
+
+/** The module-level compare draft (r2.1 §2.2): the two option keys
+ * currently staged in the selectors, consumed only by an explicit
+ * Apply and validated on every change event. */
+const lhCompareDraft = { a: null, b: null };
+
+/** The choice map of the derived generations (r2.1 §4.3): one entry per
+ * (generation, iteration) pair of the loaded history, keyed by the
+ * `g<generation>i<iteration>` pair key in derivation order. */
+function compareChoiceMap(derived) {
+  const map = {};
+  for (const card of derived.generations) {
+    for (const iteration of card.iterations) {
+      map[`g${card.generation.index}i${iteration.index}`] = {
+        generation: card.generation.index,
+        iteration: iteration.index,
+        templateId: card.generation.templateId,
+      };
+    }
+  }
+  return map;
+}
+
+function renderComparePlaceholder() {
+  const container = document.getElementById("lh-compare");
   container.replaceChildren();
-  if (cardA === null && cardB === null) {
-    const note = document.createElement("p");
-    note.textContent = "Select two iterations of the same stage template and press Apply.";
-    container.appendChild(note);
-    return;
+  const note = document.createElement("p");
+  note.textContent = "Select two iterations of the same stage template and press Apply.";
+  container.appendChild(note);
+  for (const id of ["lh-compare-a", "lh-compare-b"]) {
+    const select = document.getElementById(id);
+    select.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "— select —";
+    select.appendChild(placeholder);
+    select.value = "";
   }
-  if (cardA === null || cardB === null) {
-    const note = document.createElement("p");
-    note.textContent = "Both sides must be selected.";
-    container.appendChild(note);
-    return;
+  document.getElementById("lh-compare-apply").disabled = true;
+}
+
+function populateCompareSelects(choiceMap) {
+  for (const id of ["lh-compare-a", "lh-compare-b"]) {
+    const draftKey = id === "lh-compare-a" ? lhCompareDraft.a : lhCompareDraft.b;
+    const select = document.getElementById(id);
+    select.replaceChildren();
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "— select —";
+    select.appendChild(placeholder);
+    for (const key of Object.keys(choiceMap)) {
+      const entry = choiceMap[key];
+      const option = document.createElement("option");
+      option.value = key;
+      option.textContent = `Generation ${entry.generation} · iteration ${entry.iteration} · template ${entry.templateId}`;
+      select.appendChild(option);
+    }
+    select.value = draftKey !== null && choiceMap[draftKey] !== undefined ? draftKey : "";
   }
-  const generationA = cardA.generation;
-  const generationB = cardB.generation;
-  if (generationA.templateId !== generationB.templateId) {
-    const note = document.createElement("p");
-    note.textContent = `contract: template_mismatch (${generationA.templateId} vs ${generationB.templateId})`;
-    container.appendChild(note);
-    return;
+}
+
+/** The feedback note of the not-applied compare surface: the default
+ * invitation, or the typed draft refusal of the current draft. */
+function renderCompareNote(container, choiceMap) {
+  container.replaceChildren();
+  const note = document.createElement("p");
+  let text = "Select two iterations of the same stage template and press Apply.";
+  if (lhCompareDraft.a !== null || lhCompareDraft.b !== null) {
+    let refusal = null;
+    try {
+      compareOwner.validateDraft({ a: lhCompareDraft.a, b: lhCompareDraft.b }, choiceMap);
+      text = "Ready to compare. Press Apply.";
+    } catch (error) {
+      refusal = error instanceof UiContractError ? error.reason : null;
+    }
+    if (refusal === "same_pair") {
+      text = "Select two different iterations.";
+    } else if (refusal === "template_mismatch") {
+      text = "The selected iterations use different templates.";
+    } else if (refusal === "unknown_pair") {
+      text = "One of the selected iterations is not available in the loaded history.";
+    }
   }
-  const rows = document.createElement("div");
-  const side = (label, card) => {
+  note.textContent = text;
+  container.appendChild(note);
+}
+
+/** The per-execution line of one compare side (r2.1 §6.2): one line per
+ * execution combining its identity, its task, its recorded decision
+ * outcome and its decision child ids. */
+function compareExecutionValue(view) {
+  const execution = view.record;
+  let value = `${execution.index} · ${execution.type} ${execution.stateId}`;
+  if (execution.stageTask !== undefined && execution.stageTask !== null) {
+    value += ` · task ${execution.stageTask.taskId} r${execution.stageTask.taskRevision}`;
+  }
+  if (execution.record === "execution_decision") {
+    if (execution.result === null) {
+      value += " · no recorded outcome";
+    } else if (execution.result.status === "selected") {
+      value += ` · decision ${execution.result.outcome}`;
+    } else {
+      value += ` · decision ${execution.result.status}`;
+    }
+  }
+  for (const constraint of view.activeConstraints) {
+    value += ` · ${constraint.id}`;
+  }
+  for (const relation of view.violatedRelations) {
+    value += ` · ${relation.id}`;
+  }
+  return value;
+}
+
+/** The applied comparison (r2.1 §6.2): the two side boxes of the
+ * selected iterations, each scoped to exactly its own generation and
+ * iteration, plus the plan-revision note outside the side boxes. */
+function renderAppliedComparison(container, derived, comparison) {
+  container.replaceChildren();
+  const cardFor = (generationIndex) =>
+    derived.generations.find((card) => card.generation.index === generationIndex) ?? null;
+  const renderSide = (label, side) => {
     const box = document.createElement("div");
     box.className = "lh-compare-side";
     const heading = document.createElement("h5");
-    heading.textContent = `${label}: Generation ${card.generation.index} · iteration ${card.iterations.length === 0 ? "–" : String(card.iterations[card.iterations.length - 1].index)}`;
+    heading.textContent = `${label}: Generation ${side.generationIndex} · iteration ${side.iterationIndex}`;
     box.appendChild(heading);
-    kvLine(box, "plan", digestShorthand(card.generation.planSha256));
-    kvLine(box, "initial budget", String(card.generation.initialBudget));
-    kvLine(box, "opened at", String(card.generation.openedTransitionCount));
-    kvLine(box, "closed", closureText(card.generation.closed, ""));
-    for (const execution of card.executions) {
-      if (execution.record.stageTask !== undefined && execution.record.stageTask !== null) {
+    const card = cardFor(side.generationIndex);
+    if (card !== null) {
+      const iteration = card.iterations.find((entry) => entry.index === side.iterationIndex) ?? null;
+      kvLine(box, "generation plan", digestShorthand(card.generation.planSha256));
+      kvLine(box, "generation budget", String(card.generation.initialBudget));
+      kvLine(box, "generation opened at", String(card.generation.openedTransitionCount));
+      const closure = document.createElement("div");
+      closure.className = "lh-closure";
+      closure.textContent =
+        iteration === null || iteration.closed === null ? "open" : `closed ${closureText(iteration.closed, "")}`;
+      box.appendChild(closure);
+      for (const view of card.executions) {
+        if (view.binding !== null && view.binding.iterationIndex === side.iterationIndex) {
+          kvLine(box, "execution", compareExecutionValue(view));
+        }
+      }
+      for (const grant of side.grants) {
+        const waitIndex =
+          iteration !== null && iteration.closed !== null && iteration.closed.waitIndex != null
+            ? ` (wait ${iteration.closed.waitIndex})`
+            : "";
         kvLine(
           box,
-          "task",
-          `${execution.record.stageTask.taskId} r${execution.record.stageTask.taskRevision} body ${digestShorthand(execution.record.stageTask.bodySha256)}`,
+          "grant",
+          `+${grant.additionalIterations} additional iteration${grant.additionalIterations === 1 ? "" : "s"}${waitIndex}`,
         );
       }
     }
-    for (const grant of card.grants) {
-      kvLine(box, "grant", `+${grant.additionalIterations} (wait ${grant.waitIndex})`);
-    }
     container.appendChild(box);
   };
-  side("Side A", cardA);
-  side("Side B", cardB);
-  const compareNote = document.createElement("p");
-  compareNote.textContent =
-    generationA.planSha256 === generationB.planSha256
-      ? "Both generations were planned on the same plan revision."
-      : "The generations were planned on different plan revisions.";
-  rows.appendChild(compareNote);
-  container.appendChild(rows);
+  renderSide("Side A", comparison.a);
+  renderSide("Side B", comparison.b);
+  const note = document.createElement("p");
+  note.textContent = comparison.samePlanRevision
+    ? "Both generations were planned on the same plan revision."
+    : "The generations were planned on different plan revisions.";
+  container.appendChild(note);
+}
+
+function renderCompareCards(derived) {
+  const container = document.getElementById("lh-compare");
+  const state = lifecycleHistoryViewer.currentState();
+  const applyButton = document.getElementById("lh-compare-apply");
+  if (state === null) {
+    return;
+  }
+  // the stale-run gate (r2.1 §1 I1): a stream publication of a run that
+  // is no longer the selected run renders nothing into the compare
+  // surface (a late settlement must never repopulate a retired view)
+  if (state.runId !== selectedRunId) {
+    renderComparePlaceholder();
+    return;
+  }
+  const selection = compareOwner.selection();
+  // the revision-drift gate (r2.1 §1 I2): an applied selection whose
+  // pin no longer matches the authoritative state is retired before
+  // any render
+  if (selection !== null && (selection.runId !== state.runId || selection.revision !== state.pin)) {
+    compareOwner.retire();
+    renderComparePlaceholder();
+    return;
+  }
+  const complete = derived.complete === true && derived.error === null;
+  const choiceMap = complete ? compareChoiceMap(derived) : {};
+  populateCompareSelects(choiceMap);
+  let draftValid = false;
+  if (complete && lhCompareDraft.a !== null && lhCompareDraft.b !== null) {
+    try {
+      draftValid = compareOwner.validateDraft({ a: lhCompareDraft.a, b: lhCompareDraft.b }, choiceMap).ok === true;
+    } catch {
+      draftValid = false;
+    }
+  }
+  applyButton.disabled = !draftValid;
+  if (selection === null) {
+    renderCompareNote(container, choiceMap);
+    return;
+  }
+  let comparison = null;
+  try {
+    comparison = deriveIterationComparison(derived, selection);
+  } catch {
+    comparison = null;
+  }
+  if (comparison === null) {
+    renderComparePlaceholder();
+    return;
+  }
+  renderAppliedComparison(container, derived, comparison);
 }
 
 function renderHistorical(container, derived) {
@@ -11825,6 +12317,13 @@ function renderLifecycleHistory(state) {
   document.getElementById("lh-identity-meta").textContent = metaA;
   document.getElementById("lh-bindings-meta").textContent = metaB;
   const derived = deriveLifecycleHistory(state, lifecycleHistoryTerminal);
+  // the revision-drift gate (r2.1 §1 I2): an applied selection whose
+  // run or pin no longer matches the authoritative state is retired
+  // before any render
+  const appliedSelection = compareOwner.selection();
+  if (appliedSelection !== null && (appliedSelection.runId !== state.runId || appliedSelection.revision !== state.pin)) {
+    compareOwner.retire();
+  }
   const status = document.getElementById("lh-status");
   status.textContent = "";
   if (state.error !== null) {
@@ -11832,6 +12331,10 @@ function renderLifecycleHistory(state) {
     document.getElementById("lh-reload").hidden = false;
     document.getElementById("lh-identity-load-more").hidden = true;
     document.getElementById("lh-bindings-load-more").hidden = true;
+    // the stream-failure retirement (r2.1 §1 I3): a failed stream
+    // retires the applied comparison and clears the compare surface
+    compareOwner.retire();
+    renderComparePlaceholder();
     return;
   }
   document.getElementById("lh-identity-load-more").hidden = identity.nextAfter === null;
@@ -11844,6 +12347,7 @@ function renderLifecycleHistory(state) {
     note.className = "lh-partial";
     note.textContent = "The lifecycle history is not loaded yet (either stream is pending).";
     iterations.appendChild(note);
+    renderComparePlaceholder();
     return;
   }
   if (derived.error !== null) {
@@ -11852,6 +12356,7 @@ function renderLifecycleHistory(state) {
     note.textContent = `contract: ${derived.error.reason} — the placement between the streams failed; reload both streams.`;
     iterations.appendChild(note);
     document.getElementById("lh-reload").hidden = false;
+    renderComparePlaceholder();
     return;
   }
   if (derived.generations.length === 0 && derived.unplacedExecutions.length === 0) {
@@ -11877,71 +12382,6 @@ function renderLifecycleHistory(state) {
   renderHistorical(document.getElementById("lh-historical"), derived);
   status.textContent =
     derived.complete && derived.error === null ? "Streams complete." : "Waiting for more stream pages.";
-}
-
-let lhCompareSelection = { a: null, b: null };
-
-function compareChoiceLabel(card) {
-  const lastIteration = card.iterations.length === 0 ? null : card.iterations[card.iterations.length - 1];
-  return `Generation ${card.generation.index} · template ${card.generation.templateId}${lastIteration === null ? "" : ` · iteration ${lastIteration.index}`}`;
-}
-
-function renderCompareCards(derived) {
-  const container = document.getElementById("lh-compare");
-  const state = lifecycleHistoryViewer.currentState();
-  if (state === null) {
-    return;
-  }
-  const selectA = document.getElementById("lh-compare-a");
-  const selectB = document.getElementById("lh-compare-b");
-  selectA.replaceChildren();
-  selectB.replaceChildren();
-  const addPlaceholder = (select) => {
-    const placeholder = document.createElement("option");
-    placeholder.value = "";
-    placeholder.textContent = "— select —";
-    select.appendChild(placeholder);
-  };
-  addPlaceholder(selectA);
-  addPlaceholder(selectB);
-  const choices = [];
-  derived.generations.forEach((card) => {
-    const option = document.createElement("option");
-    const key = String(card.generation.index);
-    option.value = key;
-    option.textContent = compareChoiceLabel(card);
-    choices.push(key);
-    selectA.appendChild(option);
-  });
-  derived.generations.forEach((card) => {
-    const option = document.createElement("option");
-    option.value = String(card.generation.index);
-    option.textContent = compareChoiceLabel(card);
-    selectB.appendChild(option);
-  });
-  if (lhCompareSelection.a !== null && !choices.includes(lhCompareSelection.a)) {
-    lhCompareSelection = { a: null, b: null };
-  }
-  if (lhCompareSelection.b !== null && !choices.includes(lhCompareSelection.b)) {
-    lhCompareSelection = { a: null, b: null };
-  }
-  selectA.value = lhCompareSelection.a ?? "";
-  selectB.value = lhCompareSelection.b ?? "";
-  const applyButton = document.getElementById("lh-compare-apply");
-  const generationByIndex = new Map();
-  for (const card of derived.generations) {
-    generationByIndex.set(String(card.generation.index), card);
-  }
-  applyButton.textContent = "Apply compare";
-  if (lhCompareSelection.a === null && lhCompareSelection.b === null) {
-    renderCompare(container, null, null);
-    return;
-  }
-  renderCompare(
-    container,
-    lhCompareSelection.a === null ? null : generationByIndex.get(lhCompareSelection.a) ?? null,
-    lhCompareSelection.b === null ? null : generationByIndex.get(lhCompareSelection.b) ?? null,
-  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -12818,6 +13258,10 @@ function boot() {
   });
   document.getElementById("lh-reload").addEventListener("click", () => {
     clearMessages();
+    // the explicit reload retires the applied comparison (r2.1 §1 I4)
+    // before the streams restart, so a completed reload can never
+    // resurrect the destroyed selection
+    compareOwner.retire();
     if (lifecycleHistoryViewer !== null) {
       lifecycleHistoryViewer.reload();
     }
@@ -12897,16 +13341,85 @@ function boot() {
     }
     renderReview(reviewViewer === null ? null : reviewViewer.currentState());
   });
-  document.getElementById("lh-compare-apply").addEventListener("click", () => {
-    const valueA = document.getElementById("lh-compare-a").value;
-    const valueB = document.getElementById("lh-compare-b").value;
-    lhCompareSelection = {
-      a: valueA === "" ? null : valueA,
-      b: valueB === "" ? null : valueB,
-    };
-    if (lifecycleHistoryViewer !== null) {
-      renderLifecycleHistory(lifecycleHistoryViewer.currentState());
+  /** The draft change handler of the compare selectors (r2.1 §2.2):
+   * the draft is read from the selectors, validated through the owner
+   * and the Apply availability plus the feedback note are updated
+   * before any Apply click. An applied selection is never touched by a
+   * draft change (only the Apply availability follows the draft). */
+  const refreshCompareDraftState = () => {
+    const applyButton = document.getElementById("lh-compare-apply");
+    const state = lifecycleHistoryViewer === null ? null : lifecycleHistoryViewer.currentState();
+    if (state === null || state.runId !== selectedRunId) {
+      applyButton.disabled = true;
+      return;
     }
+    const selection = compareOwner.selection();
+    if (selection !== null && (selection.runId !== state.runId || selection.revision !== state.pin)) {
+      compareOwner.retire();
+      renderComparePlaceholder();
+      return;
+    }
+    const derived = deriveLifecycleHistory(state, lifecycleHistoryTerminal);
+    const usable = derived.error === null && derived.complete === true;
+    const choiceMap = usable ? compareChoiceMap(derived) : {};
+    let draftValid = false;
+    if (usable && lhCompareDraft.a !== null && lhCompareDraft.b !== null) {
+      try {
+        draftValid = compareOwner.validateDraft({ a: lhCompareDraft.a, b: lhCompareDraft.b }, choiceMap).ok === true;
+      } catch {
+        draftValid = false;
+      }
+    }
+    applyButton.disabled = !draftValid;
+    if (selection === null) {
+      renderCompareNote(document.getElementById("lh-compare"), choiceMap);
+    }
+  };
+  for (const id of ["lh-compare-a", "lh-compare-b"]) {
+    document.getElementById(id).addEventListener("change", () => {
+      const value = document.getElementById(id).value;
+      if (id === "lh-compare-a") {
+        lhCompareDraft.a = value === "" ? null : value;
+      } else {
+        lhCompareDraft.b = value === "" ? null : value;
+      }
+      refreshCompareDraftState();
+    });
+  }
+  document.getElementById("lh-compare-apply").addEventListener("click", () => {
+    const state = lifecycleHistoryViewer === null ? null : lifecycleHistoryViewer.currentState();
+    if (state === null || state.runId !== selectedRunId) {
+      return;
+    }
+    const derived = deriveLifecycleHistory(state, lifecycleHistoryTerminal);
+    if (derived.error !== null || derived.complete !== true) {
+      return;
+    }
+    const draftA = lhCompareDraft.a;
+    const draftB = lhCompareDraft.b;
+    if (draftA === null || draftB === null) {
+      return;
+    }
+    const choiceMap = compareChoiceMap(derived);
+    try {
+      if (compareOwner.validateDraft({ a: draftA, b: draftB }, choiceMap).ok !== true) {
+        return;
+      }
+    } catch {
+      return;
+    }
+    const entryA = choiceMap[draftA];
+    const entryB = choiceMap[draftB];
+    compareOwner.apply({
+      runId: state.runId,
+      revision: state.pin,
+      a: { generation: entryA.generation, iteration: entryA.iteration },
+      b: { generation: entryB.generation, iteration: entryB.iteration },
+    });
+    // the drafts are consumed by the explicit Apply
+    lhCompareDraft.a = null;
+    lhCompareDraft.b = null;
+    renderCompareCards(derived);
   });
   document.getElementById("logs-load").addEventListener("click", () => {
     clearMessages();

@@ -28,6 +28,7 @@ import {
   type UiLifecycleHistoryState,
 } from "../ui/app.js";
 import { lifecycleCommands } from "./pipeline_v2_commit_history_fixture.ts";
+import { lifecycleCompareCommands } from "./pipeline_v2_commit_history_compare_fixture.ts";
 import { E2E_YAML } from "./pipeline_v2_events_fixture.ts";
 import { startControlPlaneHttpService, type RunningControlPlaneHttpService } from "../src/control_plane/http_server.ts";
 import { ControlPlaneRunBindingStore } from "../src/control_plane/run_binding_store.ts";
@@ -105,6 +106,8 @@ describe("control-plane ui lifecycle history: the real endpoints through the UI 
   const registryPath = join(smokeRoot, "registry.json");
   const fixtureRoot = join(import.meta.dir, "..", "fixtures", "control-plane");
   let service: RunningControlPlaneHttpService | null = null;
+  let COMPARE_REVISION = 0;
+  const compareRunId = () => `ui-lh-compare-${runSuffix}`;
   let port = 0;
   const runSuffix = Math.random().toString(36).slice(2, 8);
   const full = `ui-lh-full-${runSuffix}`;
@@ -164,6 +167,34 @@ describe("control-plane ui lifecycle history: the real endpoints through the UI 
     const store = await ControlPlaneRunBindingStore.open(storeRoot);
     const claim = await store.claim({ runId: full, projectId: "project-a" });
     expect(["created", "existing"]).toContain(claim.kind);
+
+    // the compare-fixture run: the three-pair reducer lifecycle written
+    // into the same state root over a loadable bundle with a budget for
+    // its thirteen committed transitions, then bound to the same project
+    const compareRun = `ui-lh-compare-${runSuffix}`;
+    const compareBundle = join(smokeRoot, "compare-bundle");
+    await mkdir(compareBundle, { recursive: true });
+    await writeFile(join(compareBundle, "pipeline.yaml"), E2E_YAML.replace("max_transitions: 8", "max_transitions: 32"));
+    await mkdir(join(compareBundle, "prompts"), { recursive: true });
+    await writeFile(join(compareBundle, "prompts", "architect.md"), "PLAN-THE-WORK\n");
+    await writeFile(join(compareBundle, "prompts", "coder.md"), "CODE-THE-TASK\n");
+    await mkdir(join(compareBundle, "schemas"), { recursive: true });
+    await writeFile(join(compareBundle, "schemas", "plan.schema.json"), JSON.stringify({ type: "object" }));
+    const comparePipeline = await loadPipelineV2(compareBundle);
+    const compareIdentity = pipelineV2RunPipelineIdentity(comparePipeline);
+    const compareAll = lifecycleCompareCommands();
+    const compareSink = new PipelineV2RunStateSink({ stateRoot, runId: compareRun });
+    for (const command of compareAll) {
+      if (command.kind === "create_run") {
+        await compareSink.dispatch({ ...command, runId: compareRun, pipeline: compareIdentity } as never);
+        continue;
+      }
+      await compareSink.dispatch(command as never);
+    }
+    COMPARE_REVISION = compareSink.snapshot?.revision ?? 0;
+    const compareClaim = await store.claim({ runId: compareRun, projectId: "project-a" });
+    expect(["created", "existing"]).toContain(compareClaim.kind);
+
     // a bound run id with no durable state at all
     const ghost = await store.claim({ runId: ghostRunId, projectId: "project-a" });
     expect(["created", "existing"]).toContain(ghost.kind);
@@ -300,6 +331,71 @@ describe("control-plane ui lifecycle history: the real endpoints through the UI 
     expect(historical.waits.map((wait) => wait.response === null ? "open" : wait.response.actionId).sort()).toEqual(["continue_stage", "revise_task"]);
     expect(historical.actions.length).toBe(4);
     expectNoLeak(JSON.stringify({ generations: derived.generations, historical: derived.historical }), secrets);
+  }, 60000);
+
+  test("ih6. the compare-fixture run serves the three paired iterations through the real endpoints", async () => {
+    const runId = compareRunId();
+    let state: UiLifecycleHistoryState = createLifecycleHistoryState(runId, COMPARE_REVISION);
+    for (let cursor = 0; ; cursor += 20) {
+      const { page: identityPage, status } = await readIdentityPage(runId, cursor, 20, COMPARE_REVISION);
+      expect(status).toBe(200);
+      const document = parseIdentityDocument(identityPage as never, runId);
+      const merged = applyIdentityPage(state, document, cursor) as UiLifecycleHistoryState;
+      expect(merged === null).toBe(false);
+      state = merged;
+      if (document.nextAfter === null) break;
+    }
+    const { page: bindingPage, status: bindingStatus } = await readBindingsPage(runId, 0, 200, COMPARE_REVISION);
+    expect(bindingStatus).toBe(200);
+    state = applyBindingsPage(state, parseExecutionBindingsDocument(bindingPage as never, runId), 0) as UiLifecycleHistoryState;
+    expect(state === null).toBe(false);
+    const derived = deriveLifecycleHistory(state, true) as unknown as {
+      complete: boolean;
+      error: { reason: string } | null;
+      generations: { generation: { index: number; templateId: string; planSha256: string }; iterations: { index: number; closed: { by: string } | null }[]; executions: { record: { index: number; executionRole: string; stateId: string; stageTask: { taskRevision: number } | null }; binding: { iterationIndex: number | null } }[] }[];
+      unplacedExecutions: { record: { index: number; executionRole: string } }[];
+      grants: unknown[];
+    };
+    expect(derived.complete).toBe(true);
+    expect(derived.error).toBeNull();
+    // the three pairs across two generations of one template
+    expect(derived.generations.map((card) => card.generation.index)).toEqual([1, 2]);
+    expect(derived.generations.map((card) => card.generation.templateId)).toEqual(["development", "development"]);
+    expect(derived.generations[0]?.generation.planSha256 === derived.generations[1]?.generation.planSha256).toBe(false);
+    // gen1 iterations 1/2 closed by grant/replanned; gen2 iteration 1 open
+    expect(derived.generations[0]?.iterations.map((iteration) => iteration.closed?.by)).toEqual(["grant", "replanned"]);
+    expect(derived.generations[1]?.iterations.map((iteration) => iteration.closed === null)).toEqual([true]);
+    // the paired execution sets, scoped per iteration through the bindings
+    const executionsOf = (generationIndex: number, iterationIndex: number | null): number[] =>
+      (derived.generations.find((card) => card.generation.index === generationIndex)?.executions ?? [])
+        .filter((view) => view.binding.iterationIndex === iterationIndex)
+        .map((view) => view.record.index)
+        .sort((a, b) => a - b);
+    expect(executionsOf(1, 1)).toEqual([2, 3, 4, 5]);
+    expect(executionsOf(1, 2)).toEqual([6, 7, 8, 9]);
+    expect(executionsOf(2, 1)).toEqual([11, 12, 13]);
+    expect(derived.unplacedExecutions.map((view) => view.record.index)).toEqual([1]);
+    // the stage-role decision executions sit inside their pairs
+    const decision4 = derived.generations[0]?.executions.find((view) => view.record.index === 4);
+    expect(decision4?.record.executionRole).toBe("stage");
+    expect(decision4?.record.stateId).toBe("review_gate");
+    // the repeated task identity: gen1 iterations consume task-1 r1,
+    // generation 2 consumes task-1 r2
+    const taskRevisions = (generationIndex: number, iterationIndex: number): (number | null)[] =>
+      (derived.generations.find((card) => card.generation.index === generationIndex)?.executions ?? [])
+        .filter((view) => view.binding.iterationIndex === iterationIndex && view.record.stageTask != null)
+        .map((view) => view.record.stageTask?.taskRevision ?? null);
+    expect(taskRevisions(1, 1)).toEqual([1]);
+    expect(taskRevisions(1, 2)).toEqual([1]);
+    expect(taskRevisions(2, 1)).toEqual([2]);
+    // one grant on generation 1
+    expect(derived.grants).toHaveLength(1);
+    // the streams are zero-write over the compare run tree
+    const runTree = join(stateRoot, "pipeline-runs", runId);
+    const before = fingerprintTree(runTree);
+    await readIdentityPage(runId, 0, 20, COMPARE_REVISION);
+    await readBindingsPage(runId, 0, 200, COMPARE_REVISION);
+    expect(fingerprintTree(runTree)).toBe(before);
   }, 60000);
 
   test("ih3. the cursor contract: caught-up empty page, beyond-the-snapshot, stale pin", async () => {

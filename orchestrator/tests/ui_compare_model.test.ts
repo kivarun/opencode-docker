@@ -1,0 +1,311 @@
+import { describe, expect, test } from "bun:test";
+import {
+  applyBindingsPage,
+  applyIdentityPage,
+  createCompareSelectionOwner,
+  createLifecycleHistoryState,
+  deriveIterationComparison,
+  deriveLifecycleHistory,
+  parseExecutionBindingsDocument,
+  parseIdentityDocument,
+  type UiContractError,
+} from "../ui/app.js";
+import type { PipelineV2RunState } from "../src/pipeline_v2_state.ts";
+import { projectPipelineV2IdentityPage } from "../src/pipeline_v2_identity.ts";
+import { projectPipelineV2ExecutionBindings } from "../src/pipeline_v2_execution_bindings.ts";
+import { apply } from "./pipeline_v2_commit_history_fixture.ts";
+import {
+  COMPARE_RUN_ID,
+  lifecycleCompareCommands,
+  lifecycleCompareNullResultCommands,
+} from "./pipeline_v2_commit_history_compare_fixture.ts";
+
+/**
+ * The model battery of the S5 corrective overlay: the production
+ * comparison derivation owner declared by r2.1 §6.2 —
+ * `createCompareSelectionOwner()` and `deriveIterationComparison(derived,
+ * selection)` with the §2 semantics (explicit runId/revision pin,
+ * draft/applied distinction, agreement gate) and the §4 integrity
+ * relationship. One owner, three entry layers, no parallel
+ * implementation.
+ *
+ * RED-FIRST NOTE: this file imports exports that do not exist yet — the
+ * whole file is an import-only red until the production owner lands. It
+ * pins the exact contract the production must satisfy.
+ */
+
+const state: PipelineV2RunState = apply(lifecycleCompareCommands());
+const REVISION = state.revision;
+
+function identityPageDocument(target: PipelineV2RunState = state): Record<string, unknown> {
+  const page = projectPipelineV2IdentityPage(target, { after: 0, limit: 200, revision: target.revision });
+  return JSON.parse(
+    JSON.stringify({
+      schema_version: 1,
+      kind: "identity",
+      run_id: COMPARE_RUN_ID,
+      revision: page.revision,
+      after: page.after,
+      records: page.records,
+      next_after: page.nextAfter,
+    }),
+  ) as Record<string, unknown>;
+}
+
+function bindingsPageDocument(target: PipelineV2RunState = state): Record<string, unknown> {
+  const page = projectPipelineV2ExecutionBindings(target, { after: 0, limit: 200 });
+  return JSON.parse(
+    JSON.stringify({
+      schema_version: 1,
+      kind: "execution_bindings",
+      run_id: COMPARE_RUN_ID,
+      revision: page.revision,
+      after: page.after,
+      records: page.records,
+      next_after: page.nextAfter,
+    }),
+  ) as Record<string, unknown>;
+}
+
+function derivedViewOf(target: PipelineV2RunState): Record<string, unknown> {
+  let merged = createLifecycleHistoryState(COMPARE_RUN_ID, target.revision);
+  merged = applyBindingsPage(merged, parseExecutionBindingsDocument(bindingsPageDocument(target) as never, COMPARE_RUN_ID), 0);
+  merged = applyIdentityPage(merged, parseIdentityDocument(identityPageDocument(target) as never, COMPARE_RUN_ID), 0);
+  return deriveLifecycleHistory(merged, true) as never;
+}
+
+function derivedView(): Record<string, unknown> {
+  return derivedViewOf(state);
+}
+
+const contractReason = (run: () => unknown): string => {
+  try {
+    run();
+  } catch (error) {
+    return (error as UiContractError).reason;
+  }
+  return "no-error";
+};
+
+describe("S5 comparison derivation owner (r2.1 §2/§4/§6.2)", () => {
+  test("o1. the selection owner exists with the draft/applied distinction", () => {
+    const owner = createCompareSelectionOwner();
+    expect(owner.selection()).toBeNull();
+    expect(owner.selectedRunId()).toBeNull();
+  });
+
+  test("o2. Apply records the structured selection with the applied inspect pin", () => {
+    const owner = createCompareSelectionOwner();
+    owner.apply({
+      runId: COMPARE_RUN_ID,
+      revision: REVISION,
+      a: { generation: 1, iteration: 1 },
+      b: { generation: 2, iteration: 1 },
+    });
+    const selection = owner.selection() as {
+      runId: string;
+      revision: number;
+      a: { generation: number; iteration: number } | null;
+      b: { generation: number; iteration: number } | null;
+    };
+    expect(selection.runId).toBe(COMPARE_RUN_ID);
+    expect(selection.revision).toBe(REVISION);
+    expect(selection.a).toEqual({ generation: 1, iteration: 1 });
+    expect(selection.b).toEqual({ generation: 2, iteration: 1 });
+  });
+
+  test("o3. retire clears the selection (the P1–P8 invalidation core)", () => {
+    const owner = createCompareSelectionOwner();
+    owner.apply({ runId: COMPARE_RUN_ID, revision: REVISION, a: { generation: 1, iteration: 1 }, b: { generation: 2, iteration: 1 } });
+    owner.retire();
+    expect(owner.selection()).toBeNull();
+    expect(owner.selectedRunId()).toBeNull();
+  });
+
+  test("o4. draft validation: resolvable, same-template, distinct", () => {
+    const owner = createCompareSelectionOwner();
+    const choiceMap = {
+      g1i1: { generation: 1, iteration: 1, templateId: "development" },
+      g1i2: { generation: 1, iteration: 2, templateId: "development" },
+      g2i1: { generation: 2, iteration: 1, templateId: "development" },
+    };
+    expect(owner.validateDraft({ a: "g1i1", b: "g2i1" }, choiceMap)).toEqual({ ok: true });
+    expect(contractReason(() => owner.validateDraft({ a: "g1i1", b: "g9i9" }, choiceMap))).toBe("unknown_pair");
+    expect(contractReason(() => owner.validateDraft({ a: "g1i1", b: "g1i1" }, choiceMap))).toBe("same_pair");
+    const mixedMap = { ...choiceMap, g3i1: { generation: 3, iteration: 1, templateId: "staging" } };
+    expect(contractReason(() => owner.validateDraft({ a: "g1i1", b: "g3i1" }, mixedMap))).toBe("template_mismatch");
+  });
+
+  test("o5. the agreement gate refuses a selection whose run differs from the current viewer run", () => {
+    const owner = createCompareSelectionOwner();
+    owner.apply({ runId: COMPARE_RUN_ID, revision: REVISION, a: { generation: 1, iteration: 1 }, b: { generation: 2, iteration: 1 } });
+    expect(owner.agrees(COMPARE_RUN_ID)).toBe(true);
+    expect(owner.agrees("other-run")).toBe(false);
+  });
+
+  test("d1. the comparison resolves both selected iterations with their exact scope", () => {
+    const derived = derivedView() as never;
+    const comparison = deriveIterationComparison(derived, {
+      runId: COMPARE_RUN_ID,
+      revision: REVISION,
+      a: { generation: 1, iteration: 1 },
+      b: { generation: 2, iteration: 1 },
+    }) as {
+      a: { generationIndex: number; iterationIndex: number; tasks: { taskId: string; taskRevision: number }[]; decisionOutcomes: (string | null)[]; grants: { additionalIterations: number }[] };
+      b: { generationIndex: number; iterationIndex: number; tasks: { taskId: string; taskRevision: number }[]; decisionOutcomes: (string | null)[]; grants: { additionalIterations: number }[] };
+      samePlanRevision: boolean;
+    };
+    expect(comparison.a.generationIndex).toBe(1);
+    expect(comparison.a.iterationIndex).toBe(1);
+    expect(comparison.a.tasks).toEqual([{ taskId: "task-1", taskRevision: 1 }]);
+    expect(comparison.a.decisionOutcomes).toEqual(["changes_requested"]);
+    // the authoritative replay: iteration 1 was closed by the +1 grant,
+    // so the grant belongs to side A (grant attribution is intrinsic to
+    // the selected iteration, never to the opposite side)
+    expect(comparison.a.grants).toEqual([{ additionalIterations: 1 }]);
+    expect(comparison.b.generationIndex).toBe(2);
+    expect(comparison.b.iterationIndex).toBe(1);
+    expect(comparison.b.tasks).toEqual([{ taskId: "task-1", taskRevision: 2 }]);
+    expect(comparison.b.decisionOutcomes).toEqual(["accepted"]);
+    expect(comparison.b.grants).toEqual([]);
+    expect(comparison.samePlanRevision).toBe(false);
+  });
+
+  test("d2. a selection whose revision pin disagrees with the derivation basis is refused", () => {
+    const derived = derivedView() as never;
+    expect(
+      contractReason(() =>
+        deriveIterationComparison(derived, {
+          runId: COMPARE_RUN_ID,
+          revision: REVISION - 1,
+          a: { generation: 1, iteration: 1 },
+          b: { generation: 2, iteration: 1 },
+        }),
+      ),
+    ).toBe("pin_disagreement");
+  });
+
+  test("d3. a selection whose run id disagrees with the derivation basis is refused", () => {
+    const derived = derivedView() as never;
+    expect(
+      contractReason(() =>
+        deriveIterationComparison(derived, {
+          runId: "other-run",
+          revision: REVISION,
+          a: { generation: 1, iteration: 1 },
+          b: { generation: 2, iteration: 1 },
+        }),
+      ),
+    ).toBe("pin_disagreement");
+  });
+
+  test("d4. an unresolvable pair key is refused", () => {
+    const derived = derivedView() as never;
+    expect(
+      contractReason(() =>
+        deriveIterationComparison(derived, {
+          runId: COMPARE_RUN_ID,
+          revision: REVISION,
+          a: { generation: 1, iteration: 7 },
+          b: { generation: 2, iteration: 1 },
+        }),
+      ),
+    ).toBe("unknown_pair");
+  });
+
+  test("d5. a cross-template pair is refused", () => {
+    // craft a derivation basis whose second generation carries another
+    // template: the pair must refuse before any side is built
+    const derived = JSON.parse(JSON.stringify(derivedView())) as {
+      generations: { generation: { index: number; templateId: string } }[];
+    };
+    derived.generations[1]!.generation.templateId = "staging";
+    expect(
+      contractReason(() =>
+        deriveIterationComparison(derived as never, {
+          runId: COMPARE_RUN_ID,
+          revision: REVISION,
+          a: { generation: 1, iteration: 1 },
+          b: { generation: 2, iteration: 1 },
+        }),
+      ),
+    ).toBe("template_mismatch");
+  });
+
+  test("d6. the same pair on both sides is refused", () => {
+    const derived = derivedView() as never;
+    expect(
+      contractReason(() =>
+        deriveIterationComparison(derived, {
+          runId: COMPARE_RUN_ID,
+          revision: REVISION,
+          a: { generation: 1, iteration: 1 },
+          b: { generation: 1, iteration: 1 },
+        }),
+      ),
+    ).toBe("same_pair");
+  });
+
+  test("d7. the comparison is deterministic and deep-frozen", () => {
+    const derived = derivedView() as never;
+    const selection = { runId: COMPARE_RUN_ID, revision: REVISION, a: { generation: 1, iteration: 1 }, b: { generation: 2, iteration: 1 } };
+    const first = deriveIterationComparison(derived, selection) as Record<string, unknown>;
+    const second = deriveIterationComparison(derived, selection) as Record<string, unknown>;
+    expect(JSON.stringify(first)).toBe(JSON.stringify(second));
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(Object.isFrozen(first.a as object)).toBe(true);
+    expect(Object.isFrozen(first.b as object)).toBe(true);
+  });
+
+  test("d8. the grant of the granted iteration is attributed to its own side only", () => {
+    const derived = derivedView() as never;
+    const comparison = deriveIterationComparison(derived, {
+      runId: COMPARE_RUN_ID,
+      revision: REVISION,
+      a: { generation: 1, iteration: 1 },
+      b: { generation: 1, iteration: 2 },
+    }) as {
+      a: { grants: { additionalIterations: number }[] };
+      b: { grants: { additionalIterations: number }[] };
+    };
+    expect(comparison.a.grants).toEqual([{ additionalIterations: 1 }]);
+    expect(comparison.b.grants).toEqual([]);
+    // the reversed attribution: the grant stays with iteration 1
+    // regardless of which side it is rendered on
+    const reversed = deriveIterationComparison(derived, {
+      runId: COMPARE_RUN_ID,
+      revision: REVISION,
+      a: { generation: 1, iteration: 2 },
+      b: { generation: 1, iteration: 1 },
+    }) as {
+      a: { grants: { additionalIterations: number }[] };
+      b: { grants: { additionalIterations: number }[] };
+    };
+    expect(reversed.a.grants).toEqual([]);
+    expect(reversed.b.grants).toEqual([{ additionalIterations: 1 }]);
+  });
+
+  test("d9. a producer-coherent in-flight decision execution contributes no recorded outcome (E3)", () => {
+    // the null-result basis is the REAL reducer-valid prefix whose
+    // execution 13 is a genuine in-flight decision execution (durable
+    // phase `evaluating`, no recorded result, no decision children) —
+    // never a hand-forged null on a settled execution
+    const prefixState = apply(lifecycleCompareNullResultCommands());
+    expect(prefixState.status).toBe("active");
+    const derived = derivedViewOf(prefixState);
+    const comparison = deriveIterationComparison(derived, {
+      runId: COMPARE_RUN_ID,
+      revision: prefixState.revision,
+      a: { generation: 1, iteration: 1 },
+      b: { generation: 2, iteration: 1 },
+    }) as {
+      a: { decisionOutcomes: (string | null)[] };
+      b: { decisionOutcomes: (string | null)[] };
+    };
+    // side B owns the in-flight decision execution 13: the absent durable
+    // result contributes null — never a fabricated outcome, never an error
+    expect(comparison.b.decisionOutcomes).toEqual([null]);
+    // side A keeps its actual recorded outcome untouched
+    expect(comparison.a.decisionOutcomes).toEqual(["changes_requested"]);
+  });
+});

@@ -237,7 +237,7 @@ describe("ui lifecycle-history wiring: the real module under the fake DOM", () =
     expect(probe.posts).toEqual([]);
   });
 
-  test("w3. the compare selects only same-template pairs and renders both sides", async () => {
+  test("w3. the compare pairs iterations and renders the two selected sides", async () => {
     const probe = makeProbe({ inspect: { revision: 24 } });
     const harness = await harnessOf(probe);
     harness.clickRunInspect(0);
@@ -247,14 +247,62 @@ describe("ui lifecycle-history wiring: the real module under the fake DOM", () =
     await Bun.sleep(5);
     const selectA = harness.element("lh-compare-a");
     const selectB = harness.element("lh-compare-b");
-    selectA.value = "1";
-    selectB.value = "2";
+    // the compare pairs ITERATIONS, not generations: one option per
+    // iteration of the loaded generations, keyed by generation+iteration
+    const optionValues = (selectA.children as { value?: string }[]).map((child) => child.value ?? "");
+    expect(optionValues).toEqual(["", "g1i1", "g1i2", "g2i1"]);
+    // drafts are set through real change events (the selection owner
+    // validates on change, never on read)
+    selectA.value = "g1i1";
+    selectA.dispatch("change");
+    selectB.value = "g2i1";
+    selectB.dispatch("change");
     harness.element("lh-compare-apply").click();
     await Bun.sleep(5);
-    const lines = lhSectionText(harness);
-    expect(lines.some((line) => line.startsWith("Side A: Generation 1"))).toBe(true);
-    expect(lines.some((line) => line.startsWith("Side B: Generation 2"))).toBe(true);
-    expect(lines.some((line) => line.includes("different plan revisions"))).toBe(true);
+    // each `.lh-compare-side` is queried independently, identified by its
+    // explicit Side A / Side B label AND exact generation/iteration
+    // heading, and read through the collected descendant LINES
+    // (FakeElement.textContent does not aggregate descendants)
+    const sideEls = harness.element("lh-compare").querySelectorAll(".lh-compare-side");
+    expect(sideEls).toHaveLength(2);
+    const sideLines = (el: (typeof sideEls)[number]): string[] => {
+      const lines: string[] = [];
+      const walk = (node: { children: unknown[]; textContent: string; className: string }) => {
+        if (node.className.split(" ").includes("lh-kv") && node.children.length > 0) {
+          const joined = node.children.map((c) => String((c as { textContent: string }).textContent)).join(" ");
+          if (joined !== "") lines.push(joined);
+          return;
+        }
+        if (node.children.length === 0) {
+          if (node.textContent !== "") lines.push(node.textContent);
+          return;
+        }
+        for (const child of node.children) walk(child as { children: unknown[]; textContent: string; className: string });
+      };
+      walk(el as unknown as { children: unknown[]; textContent: string; className: string });
+      return lines;
+    };
+    const headingOf = (el: (typeof sideEls)[number]): string => {
+      const heading = el.querySelector("h5");
+      return heading === null ? "" : heading.textContent;
+    };
+    const sideA = sideEls.find((el) => headingOf(el).includes("Side A") && headingOf(el).includes("Generation 1") && headingOf(el).includes("iteration 1"));
+    const sideB = sideEls.find((el) => headingOf(el).includes("Side B") && headingOf(el).includes("Generation 2") && headingOf(el).includes("iteration 1"));
+    expect(sideA).toBeDefined();
+    expect(sideB).toBeDefined();
+    const linesA = sideLines(sideA as (typeof sideEls)[number]);
+    const linesB = sideLines(sideB as (typeof sideEls)[number]);
+    // exact membership: side A carries iteration 1's execution identity
+    // and task identity
+    expect(linesA.some((line) => line.includes("execution 2") && line.includes("task-a r1"))).toBe(true);
+    // exact membership: side B (the open generation-2 iteration) carries
+    // no executed work at all
+    expect(linesB.some((line) => line.startsWith("execution "))).toBe(false);
+    expect(linesB.some((line) => line.includes("task-a"))).toBe(false);
+    // cross-side exclusions: generation 1's work never leaks into side B
+    expect(linesB.some((line) => line.includes("execution 2"))).toBe(false);
+    expect(linesA.some((line) => line.includes("Generation 2"))).toBe(false);
+    expect(lhSectionText(harness).some((line) => line.includes("different plan revisions"))).toBe(true);
     expect(probe.posts).toEqual([]);
   });
 

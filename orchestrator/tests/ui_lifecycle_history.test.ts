@@ -115,7 +115,11 @@ const BINDING_RECORDS = [
   { record: "execution_binding", execution_index: 2, generation_index: 1, iteration_index: 1 },
   { record: "execution_binding", execution_index: 3, generation_index: null, iteration_index: null },
   { record: "execution_binding", execution_index: 4, generation_index: null, iteration_index: null },
-  { record: "execution_binding", execution_index: 5, generation_index: 1, iteration_index: 2 },
+  // execution 5 is the post-revise stage execution of generation 2,
+  // iteration 1 (task-a r2); the binding (2, 1) is its authoritative
+  // placement. The historical transposition (1, 2) is preserved as the
+  // explicit R6 negative pin below.
+  { record: "execution_binding", execution_index: 5, generation_index: 2, iteration_index: 1 },
 ];
 
 const identityPageA = {
@@ -343,8 +347,8 @@ describe("ui lifecycle-history model: the placement and derivation", () => {
     expect(view.generations).toHaveLength(2);
     const generation1 = view.generations[0] as { generation: { index: number }; executions: { record: { index: number; stateId: string; stageTask: unknown } }[] };
     const generation2 = view.generations[1] as typeof generation1;
-    expect(generation1.executions.map((entry) => entry.record.index).sort()).toEqual([2, 5]);
-    expect(generation2.executions).toHaveLength(0);
+    expect(generation1.executions.map((entry) => entry.record.index).sort()).toEqual([2]);
+    expect(generation2.executions.map((entry) => entry.record.index)).toEqual([5]);
     // the two unbound planning executions (1 and 4) stay outside cards
     expect(view.unplacedExecutions).toHaveLength(3);
     // iterations of generation 1 carry the closure reasons of the fixture
@@ -392,6 +396,21 @@ describe("ui lifecycle-history model: the placement and derivation", () => {
     state = applyBindingsPage(state, parseExecutionBindingsDocument(damaged, RUN), 0);
     const view = deriveLifecycleHistory(state, true);
     expect(view.error).toEqual({ layer: "contract", reason: "unresolved_generation" });
+  });
+
+  test("R6 negative: the historical identity/binding disagreement is the typed role_index_disagreement", () => {
+    // the exact inconsistent shape the fixture carried before its
+    // correction: execution 5's identity record declares iteration_index
+    // 1 while its binding record names (generation 1, iteration 2)
+    const transposed = JSON.parse(JSON.stringify(bindingsPage));
+    transposed.records[4].generation_index = 1;
+    transposed.records[4].iteration_index = 2;
+    let state = createLifecycleHistoryState(RUN, 24);
+    state = applyIdentityPage(state, parseIdentityDocument(identityPageA, RUN), 0);
+    state = applyIdentityPage(state, parseIdentityDocument(identityPageB, RUN), identityPageB.after);
+    state = applyBindingsPage(state, parseExecutionBindingsDocument(transposed, RUN), 0);
+    const view = deriveLifecycleHistory(state, true);
+    expect(view.error).toEqual({ layer: "contract", reason: "role_index_disagreement" });
   });
 
   test("an incomplete stream keeps placements honest instead of claiming completeness", () => {

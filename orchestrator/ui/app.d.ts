@@ -1195,13 +1195,41 @@ export declare function deriveLifecycleHistory(
   state: UiLifecycleHistoryState,
   terminal: boolean,
 ): {
-  readonly complete: boolean;
-  readonly generations: readonly unknown[];
-  readonly unplacedExecutions: readonly unknown[];
-  readonly historical: unknown;
-  readonly grants: readonly unknown[];
-  readonly error: { readonly layer: string; readonly reason: string } | null;
+  runId: string;
+  revision: number;
+  complete: boolean;
+  generations: unknown[];
+  unplacedExecutions: unknown[];
+  historical: unknown;
+  grants: unknown[];
+  error: { layer: string; reason: string } | null;
 };
+
+export declare function createCompareSelectionOwner(): {
+  readonly selection: () =>
+    | {
+        readonly runId: string;
+        readonly revision: number;
+        readonly a: { readonly generation: number; readonly iteration: number };
+        readonly b: { readonly generation: number; readonly iteration: number };
+      }
+    | null;
+  readonly selectedRunId: () => string | null;
+  readonly apply: (next: {
+    readonly runId: string;
+    readonly revision: number;
+    readonly a: { readonly generation: number; readonly iteration: number };
+    readonly b: { readonly generation: number; readonly iteration: number };
+  }) => void;
+  readonly retire: () => void;
+  readonly validateDraft: (
+    draft: { readonly a: string | null; readonly b: string | null },
+    choiceMap: Record<string, { readonly generation: number; readonly iteration: number; readonly templateId: string }>,
+  ) => { readonly ok: boolean; readonly reason?: string };
+  readonly agrees: (runId: string) => boolean;
+};
+
+export declare function deriveIterationComparison(derived: unknown, selection: unknown): unknown;
 
 export interface UiLifecycleHistoryViewer {
   inspectApplied(model: { readonly kind: "run"; readonly runId: string; readonly revision: number }): void;
