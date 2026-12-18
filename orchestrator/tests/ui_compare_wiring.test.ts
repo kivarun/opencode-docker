@@ -1534,16 +1534,36 @@ describe("ui compare wiring: corrective round 1 (C1–C4)", () => {
     // returning to the original run restores nothing either (the same
     // explicit consumption evidence for RUN's fresh inspect and its
     // fresh initial stream GETs precedes the settled assertions)
+    // D2a: the first A inspect already produced three identity responses
+    // across the three identity consumers (S5/S6/S7), so ABSOLUTE counts
+    // cannot prove fresh consumption — the pre-switch counters are
+    // captured and the fresh proof requires STRICTLY more
+    const inspectsBeforeReturn = probe.servedInspects.filter((entry) => entry.runId === RUN && entry.failed === false).length;
+    const identityBeforeReturn = probe.servedIdentity.filter((entry) => entry.path.includes(`/runs/${RUN}/identity?`)).length;
+    const bindingsBeforeReturn = probe.servedBindings.filter((entry) => entry.path.includes(`/runs/${RUN}/execution-bindings?`)).length;
     harness.clickRunInspect(0);
     expect(
-      await waitUntil(() => probe.servedInspects.filter((entry) => entry.runId === RUN && entry.failed === false).length >= 2),
+      await waitUntil(
+        () => probe.servedInspects.filter((entry) => entry.runId === RUN && entry.failed === false).length > inspectsBeforeReturn,
+      ),
     ).toBe(true);
     expect(
-      await waitUntil(() => probe.servedIdentity.filter((entry) => entry.path.includes(`/runs/${RUN}/identity?`)).length >= 2),
+      await waitUntil(() => probe.servedIdentity.filter((entry) => entry.path.includes(`/runs/${RUN}/identity?`)).length > identityBeforeReturn),
     ).toBe(true);
     expect(
-      await waitUntil(() => probe.servedBindings.filter((entry) => entry.path.includes(`/runs/${RUN}/execution-bindings?`)).length >= 2),
+      await waitUntil(
+        () => probe.servedBindings.filter((entry) => entry.path.includes(`/runs/${RUN}/execution-bindings?`)).length > bindingsBeforeReturn,
+      ),
     ).toBe(true);
+    // the settled S5 lifecycle stream: the completion wait only runs
+    // after the fresh consumption evidence, so the retained status of
+    // the previous pin can never satisfy it
+    expect(await waitComplete(harness)).toBe(true);
+    // the exact three pair options, asserted BEFORE the settled
+    // retirement assertions — the fresh derivation rebuilt the compare
+    // surface from the returning run's own complete streams
+    expect(optionValues(harness)).toEqual(["g1i1", "g1i2", "g2i1"]);
+    expect(optionValuesOf(harness, "lh-compare-b")).toEqual(["g1i1", "g1i2", "g2i1"]);
     expect(harness.element("lh-compare-a").value).toBe("");
     expect(harness.element("lh-compare-b").value).toBe("");
     expect(applyDisabled(harness)).toBe(true);

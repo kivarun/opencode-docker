@@ -518,10 +518,12 @@ describe("ui compare model: corrective round 2 — the render-path retirement ow
 
   test("R2-C. a contract error on still-incomplete streams never retires (P9 retention semantics)", () => {
     // an identity page carrying an iteration whose generation has not
-    // arrived yet, with the bindings stream never loaded: the streams
-    // are loaded-but-incomplete and the derivation carries the typed
-    // orphan_iteration contract error — the render path reaches the
-    // error branch, and the owner must refuse the retirement
+    // arrived yet, served alongside a COMPLETE bindings document: both
+    // streams are LOADED, only the identity stream is still incomplete
+    // (its cursor sits at a non-null continuation) — the exact
+    // render-path shape of the P9 retention window, where the derivation
+    // carries the typed orphan_iteration contract error and the owner
+    // must refuse the retirement
     const iterationRecord = (identityPageDocument().records as Record<string, unknown>[]).find(
       (record) => record.record === "iteration",
     )!;
@@ -536,6 +538,15 @@ describe("ui compare model: corrective round 2 — the render-path retirement ow
     };
     let merged = createLifecycleHistoryState(COMPARE_RUN_ID, REVISION);
     merged = applyIdentityPage(merged, parseIdentityDocument(orphanDoc as never, COMPARE_RUN_ID), 0);
+    merged = applyBindingsPage(merged, parseExecutionBindingsDocument(bindingsPageDocument() as never, COMPARE_RUN_ID), 0);
+    const loaded = merged as unknown as {
+      identity: { loaded: boolean; nextAfter: number | null };
+      bindings: { loaded: boolean; nextAfter: number | null };
+    };
+    expect(loaded.identity.loaded).toBe(true);
+    expect(loaded.bindings.loaded).toBe(true);
+    expect(loaded.identity.nextAfter).not.toBeNull();
+    expect(loaded.bindings.nextAfter).toBeNull();
     const derived = deriveLifecycleHistory(merged as never, true) as {
       complete: boolean;
       error: { reason: string } | null;
