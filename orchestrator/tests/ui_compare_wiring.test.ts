@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { createUiHarness, jsonResponse, projectsDocument, runDocument, runsPageDocument, type FakeElement, type UiHarness } from "./ui_dom_harness.ts";
 import type { PipelineV2RunState } from "../src/pipeline_v2_state.ts";
 import { projectPipelineV2IdentityPage } from "../src/pipeline_v2_identity.ts";
@@ -1511,14 +1513,37 @@ describe("ui compare wiring: corrective round 1 (C1–C4)", () => {
     // drafts
     harness.clickRunInspect(1);
     expect(compareSides(harness)).toEqual([]);
+    // explicit consumption evidence for RUN_B BEFORE any settled
+    // assertion: RUN_B's inspect was actually served and both of its
+    // stream responses were actually handed to a fetch caller — the
+    // previous run's retained "Streams complete." status can never
+    // satisfy the completion wait ahead of RUN_B's own settlement
+    expect(
+      await waitUntil(() => probe.servedInspects.some((entry) => entry.runId === RUN_B && entry.failed === false)),
+    ).toBe(true);
+    expect(
+      await waitUntil(() => probe.servedIdentity.some((entry) => entry.path.includes(`/runs/${RUN_B}/identity?`))),
+    ).toBe(true);
+    expect(
+      await waitUntil(() => probe.servedBindings.some((entry) => entry.path.includes(`/runs/${RUN_B}/execution-bindings?`))),
+    ).toBe(true);
     expect(await waitComplete(harness)).toBe(true);
     expect(harness.element("lh-compare-a").value).toBe("");
     expect(harness.element("lh-compare-b").value).toBe("");
     expect(applyDisabled(harness)).toBe(true);
-    // returning to the original run restores nothing either
+    // returning to the original run restores nothing either (the same
+    // explicit consumption evidence for RUN's fresh inspect and its
+    // fresh initial stream GETs precedes the settled assertions)
     harness.clickRunInspect(0);
-    harness.element("lh-identity-load-more").click();
-    expect(await waitComplete(harness)).toBe(true);
+    expect(
+      await waitUntil(() => probe.servedInspects.filter((entry) => entry.runId === RUN && entry.failed === false).length >= 2),
+    ).toBe(true);
+    expect(
+      await waitUntil(() => probe.servedIdentity.filter((entry) => entry.path.includes(`/runs/${RUN}/identity?`)).length >= 2),
+    ).toBe(true);
+    expect(
+      await waitUntil(() => probe.servedBindings.filter((entry) => entry.path.includes(`/runs/${RUN}/execution-bindings?`)).length >= 2),
+    ).toBe(true);
     expect(harness.element("lh-compare-a").value).toBe("");
     expect(harness.element("lh-compare-b").value).toBe("");
     expect(applyDisabled(harness)).toBe(true);
@@ -1579,8 +1604,6 @@ describe("ui compare wiring: corrective round 1 (C1–C4)", () => {
     // destroyed selection — the unusable derivation retired it
     probe.identityTransform = null;
     harness.element("lh-reload").click();
-    await Bun.sleep(50);
-    console.log("DBG-C26 status:", JSON.stringify(lhStatus(harness)), JSON.stringify(lhSectionText(harness).filter((l) => l.includes("stream:") || l.includes("contract")).slice(0, 4)));
     expect(await waitComplete(harness)).toBe(true);
     expect(compareSides(harness)).toEqual([]);
     expect(harness.element("lh-compare-a").value).toBe("");
@@ -1745,5 +1768,136 @@ describe("ui compare wiring: corrective round 1 (C1–C4)", () => {
     };
     agreement(sideA, comparison.a.executions);
     agreement(sideB, comparison.b.executions);
+  });
+});
+
+/**
+ * The corrective-round-2 wiring battery (reviewer D1): the exported
+ * viewer factory must be free of global retirement side effects. The
+ * scenario is the reviewer's independent reproduction through the
+ * PUBLIC factory surface — the independent viewer is built from the
+ * SAME module instance as the booted application (`harness.module`),
+ * with its own transports and a no-op `onState`, and must have zero
+ * influence on the booted comparison state.
+ */
+describe("ui compare wiring: corrective round 2 (D1 instance isolation)", () => {
+  test("c32 (D1): an independent viewer instance cannot destroy the booted application's comparison and drafts", async () => {
+    const probe = makeProbe({ runs: [RUN, RUN_B] });
+    const harness = await harnessOf(probe);
+    // 1+2: boot the real application, inspect RUN at revision 112 and
+    // apply a valid comparison
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    await renderComparison(probe, harness);
+    expect(compareSides(harness).length).toBe(2);
+    // 3: stage another valid draft pair (no second Apply)
+    selectPair(harness, "g1i2", "g2i1");
+    await Bun.sleep(5);
+    expect(harness.element("lh-compare-a").value).toBe("g1i2");
+    expect(harness.element("lh-compare-b").value).toBe("g2i1");
+
+    // 4: an INDEPENDENT viewer from the exported factory of the SAME
+    // module instance, with independent transports (its own fetch, its
+    // own RUN_B documents at revisions 1 and 2) and a no-op onState —
+    // no render path of the booted application is reachable from it
+    const mod = harness.module as Record<string, unknown>;
+    const createIdentityTransportM = mod["createIdentityTransport"] as (io: unknown) => unknown;
+    const createBindingsTransportM = mod["createExecutionBindingsTransport"] as (io: unknown) => unknown;
+    const createViewerM = mod["createLifecycleHistoryViewer"] as (io: unknown) => {
+      inspectApplied(model: Record<string, unknown>): void;
+    };
+    let bRevision = 0;
+    const independentDoc = (kind: "identity" | "execution_bindings"): Record<string, unknown> => ({
+      schema_version: 1,
+      kind,
+      run_id: RUN_B,
+      revision: bRevision,
+      after: 0,
+      records: [],
+      next_after: null,
+    });
+    const independentFetch = async (
+      path: string,
+    ): Promise<{ ok: boolean; model?: unknown }> => {
+      if (/^\/v1\/runs\/[^/?]+\/identity\?/.test(path)) {
+        return { ok: true, model: parseIdentityDocument(independentDoc("identity") as never, RUN_B) };
+      }
+      if (/^\/v1\/runs\/[^/?]+\/execution-bindings\?/.test(path)) {
+        return { ok: true, model: parseExecutionBindingsDocument(independentDoc("execution_bindings") as never, RUN_B) };
+      }
+      throw new Error(`unexpected independent request ${path}`);
+    };
+    const noop = (): void => {};
+    const independentViewer = createViewerM({
+      identityTransport: createIdentityTransportM({
+        fetchIdentity: (path: string, _runId: string, _signal: AbortSignal) => independentFetch(path),
+        onStarted: noop,
+        onSettled: noop,
+      }),
+      bindingsTransport: createBindingsTransportM({
+        fetchBindings: (path: string, _runId: string, _signal: AbortSignal) => independentFetch(path),
+        onStarted: noop,
+        onSettled: noop,
+      }),
+      onState: noop,
+    });
+
+    // 5: apply RUN_B revision 1, then RUN_B revision 2 to the
+    // independent viewer — the second applied inspect is a pin change
+    independentViewer.inspectApplied({ kind: "run", runId: RUN_B, revision: 1 });
+    await Bun.sleep(5);
+    bRevision = 2;
+    independentViewer.inspectApplied({ kind: "run", runId: RUN_B, revision: 2 });
+    await Bun.sleep(5);
+
+    // 6: re-inspect RUN_A at its UNCHANGED revision 112 — the booted
+    // comparison (both applied sides) and the staged drafts must both
+    // survive an independent viewer's lifecycle
+    harness.click("inspect-selected");
+    expect(
+      await waitUntil(() => harness.status().includes(`Run ${RUN} inspected.`)),
+    ).toBe(true);
+    await Bun.sleep(5);
+    expect(compareSides(harness).length).toBe(2);
+    expect(harness.element("lh-compare-a").value).toBe("g1i2");
+    expect(harness.element("lh-compare-b").value).toBe("g2i1");
+  });
+});
+
+describe("ui compare wiring: corrective round 2 (D2 render-path consumption)", () => {
+  /** The renderLifecycleHistory source slice: the consumption pin reads
+   * the shipped module, never a copy. */
+  const renderSource = (): string => {
+    const source = readFileSync(join(import.meta.dir, "..", "ui", "app.js"), "utf8");
+    const start = source.indexOf("function renderLifecycleHistory(");
+    const next = source.indexOf("\nfunction ", start + 10);
+    return source.slice(start, next);
+  };
+
+  test("c33 (D2): the render path consumes the retirement owner for BOTH publication branches — no unconditional retirement remains", () => {
+    const slice = renderSource();
+    // the null/reset-disposal publication consumes the owner ...
+    expect(slice).toContain("if (compareRenderRetirement(state, null).retire) {");
+    expect(slice).toContain("retireCompareSelection();");
+    // ... and the derivation-error branch consumes the owner — the
+    // complete-but-unusable decision, never a bare unconditional call
+    expect(slice).toContain("if (compareRenderRetirement(state, derived).retire) {");
+    // exactly the two owner consumption sites inside renderLifecycleHistory
+    expect(slice.split("compareRenderRetirement(").length - 1).toBe(2);
+    // each consumption site guards exactly one retirement call: the line
+    // after every owner-guard if is the retirement call itself, and both
+    // owner-guarded retirements are the ONLY retirements inside the two
+    // publication branches (the accepted unconditional drift-gate and
+    // stream-failure retirements live outside them)
+    const lines = slice.split("\n");
+    for (const guard of ["if (compareRenderRetirement(state, null).retire) {", "if (compareRenderRetirement(state, derived).retire) {"]) {
+      const index = lines.findIndex((line) => line.includes(guard));
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(lines[index + 1]?.trim()).toBe("retireCompareSelection();");
+      expect(lines[index + 2]?.trim()).toBe("}");
+    }
+    // the unconditional stream-failure retirement (I3) stays exactly as
+    // accepted — it is outside the two owner-guarded publication branches
+    expect(slice).toContain("retireCompareSelection();\n    renderComparePlaceholder();");
   });
 });

@@ -559,6 +559,7 @@ describe("ui model: export surface and source restrictions", () => {
         "createReviewState",
         "createReviewViewer",
         "createCompareSelectionOwner",
+        "compareRenderRetirement",
         "createRunsState",
         "createSchedulerTimerAdapter",
         "createTaskContentTransport",

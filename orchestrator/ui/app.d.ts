@@ -1264,6 +1264,16 @@ export declare function deriveIterationComparison(
   readonly samePlanRevision: boolean;
 };
 
+/** The render-path retirement decision of the compare surface (r2.1 §1
+   I1/I3/I5, corrective round 2): the pure, independently testable owner
+   of the reset/disposal publication retirement and of the
+   complete-but-unusable derivation retirement. The booted application's
+   render path is the only consumer. */
+export declare function compareRenderRetirement(
+  state: unknown,
+  derived: unknown,
+): { readonly kind: "reset_publication" | "unusable_derivation" | "none"; readonly retire: boolean };
+
 export interface UiLifecycleHistoryViewer {
   inspectApplied(model: { readonly kind: "run"; readonly runId: string; readonly revision: number }): void;
   loadMoreIdentity(): void;
@@ -1278,6 +1288,12 @@ export declare function createLifecycleHistoryViewer(io: {
   readonly identityTransport: UiLifecycleHistoryTransport;
   readonly bindingsTransport: UiLifecycleHistoryTransport;
   readonly onState: (state: UiLifecycleHistoryState | null) => void;
+  /** The instance-owned revision-change retirement callback (r2.1 §1
+     I2, corrective round 2): invoked synchronously at a pin change when
+     the application wired one; the reusable factory itself carries no
+     global retirement side effect, and an independent viewer without
+     the callback has zero influence on the booted comparison state. */
+  readonly onRevisionChange?: () => void;
 }): UiLifecycleHistoryViewer;
 
 /* Plan and tasks (S6): the pinned identity-ledger stream consumer plus

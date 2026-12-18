@@ -7126,6 +7126,13 @@ export function createLifecycleHistoryViewer(io) {
   const identityTransport = io["identityTransport"];
   const bindingsTransport = io["bindingsTransport"];
   const onState = io["onState"];
+  // The revision-change retirement of the compare surface is owned by
+  // the booted application (r2.1 §1 I2): the reusable viewer factory
+  // itself carries no global retirement side effect. An explicitly
+  // instance-owned callback is invoked synchronously at the pin change
+  // when the application wired one; an independent viewer constructed
+  // without it has zero influence on the booted comparison state.
+  const onRevisionChange = typeof io["onRevisionChange"] === "function" ? io["onRevisionChange"] : null;
   let state = null;
   let disposed = false;
 
@@ -7277,8 +7284,12 @@ export function createLifecycleHistoryViewer(io) {
         // the revision-change invalidation (r2.1 §1 I2): the coherent
         // retirement fires at the trigger itself — with or without an
         // applied selection, the staged drafts never survive a pin
-        // change into the restarted streams
-        retireCompareSelection();
+        // change into the restarted streams. The retirement is owned
+        // by the application through the instance-owned callback; the
+        // factory itself touches no global state.
+        if (onRevisionChange !== null) {
+          onRevisionChange();
+        }
         identityTransport.invalidate();
         bindingsTransport.invalidate();
         state = createLifecycleHistoryState(runId, revision);
@@ -11346,6 +11357,10 @@ function ensureLifecycleHistoryFor(runId) {
       identityTransport: lhIdentityTransport,
       bindingsTransport: lhBindingsTransport,
       onState: (state) => renderLifecycleHistory(state),
+      // the booted application owns the revision-change retirement of
+      // its compare surface (r2.1 §1 I2): the instance-owned callback
+      // keeps the factory free of global side effects
+      onRevisionChange: () => retireCompareSelection(),
     });
   }
   if (runChanged) {
@@ -12098,6 +12113,28 @@ function retireCompareSelection() {
   lhCompareDraft.b = null;
 }
 
+/**
+ * The render-path retirement decision of the compare surface (r2.1 §1
+ * I1/I3/I5, corrective round 2): the pure, independently testable owner
+ * of the two render-path retirement conditions. The reset/disposal
+ * publication (a null state publication) always retires; a derivation
+ * error retires exactly when both underlying streams are complete (the
+ * complete-but-unusable derivation), while a contract error on
+ * still-incomplete streams stays a transient presentation failure with
+ * the P9 retention semantics. The booted application's render path is
+ * the only consumer.
+ */
+export function compareRenderRetirement(state, derived) {
+  if (state === null) {
+    return Object.freeze({ kind: "reset_publication", retire: true });
+  }
+  if (isRecord(derived) && derived["error"] !== null && derived["error"] !== undefined) {
+    const complete = isRecord(state) && streamComplete(state["identity"]) && streamComplete(state["bindings"]);
+    return Object.freeze({ kind: "unusable_derivation", retire: complete });
+  }
+  return Object.freeze({ kind: "none", retire: false });
+}
+
 /** The revision/run drift gate of the applied comparison (r2.1 §1 I2):
  * one coherent retirement whenever the applied selection no longer
  * matches the authoritative run or pin. Returns the surviving
@@ -12405,11 +12442,15 @@ function renderLifecycleHistory(state) {
   }
   if (state === null) {
     // the reset/dispose publication (r2.1 §1 I1/I8): the coherent
-    // retirement of the applied selection and the staged drafts, plus
-    // the synchronous presentation clear — a run switch or a dispose
-    // can never leave a retired comparison's drafts behind for a later
-    // clean render to restore
-    retireCompareSelection();
+    // retirement decision is owned by the independently testable
+    // retirement owner — a null publication always retires the applied
+    // selection and the staged drafts, plus the synchronous
+    // presentation clear — a run switch or a dispose can never leave a
+    // retired comparison's drafts behind for a later clean render to
+    // restore
+    if (compareRenderRetirement(state, null).retire) {
+      retireCompareSelection();
+    }
     renderComparePlaceholder();
     return;
   }
@@ -12459,13 +12500,15 @@ function renderLifecycleHistory(state) {
     note.textContent = `contract: ${derived.error.reason} — the placement between the streams failed; reload both streams.`;
     iterations.appendChild(note);
     document.getElementById("lh-reload").hidden = false;
-    if (streamComplete(state.identity) && streamComplete(state.bindings)) {
-      // the unusable-derivation retirement (r2.1 §1.3): a derivation the
-      // consumer cannot use on COMPLETE streams — a typed integrity
-      // failure — retires the stored comparison with the presentation,
-      // so a later clean reload can never resurrect the destroyed
-      // selection. A contract error on still-incomplete streams stays a
-      // transient presentation failure (the P9 retention semantics).
+    // the unusable-derivation retirement (r2.1 §1.3): the retirement
+    // decision is owned by the independently testable retirement owner
+    // — a derivation the consumer cannot use on COMPLETE streams (a
+    // typed integrity failure) retires the stored comparison with the
+    // presentation, so a later clean reload can never resurrect the
+    // destroyed selection. A contract error on still-incomplete
+    // streams stays a transient presentation failure (the P9 retention
+    // semantics).
+    if (compareRenderRetirement(state, derived).retire) {
       retireCompareSelection();
     }
     renderComparePlaceholder();

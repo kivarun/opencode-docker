@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   applyBindingsPage,
   applyIdentityPage,
+  compareRenderRetirement,
   createCompareSelectionOwner,
   createLifecycleHistoryState,
   deriveIterationComparison,
@@ -476,5 +477,82 @@ describe("S5 corrective round 1: comparison completeness and the ordered project
         expect(Object.isFrozen(entry)).toBe(true);
       }
     }
+  });
+});
+
+/**
+ * The corrective-round-2 model battery (reviewer D2): the render-path
+ * retirement owner `compareRenderRetirement(state, derived)` — the pure,
+ * independently testable owner of the two render-path retirement
+ * conditions. The tests distinguish the PRESENCE and the ABSENCE of the
+ * specific retirement behavior: the reset/disposal publication always
+ * retires; a complete-but-unusable derivation retires; a contract error
+ * on still-incomplete streams never retires (the P9 retention
+ * semantics); a clean complete derivation never retires.
+ */
+describe("ui compare model: corrective round 2 — the render-path retirement owner (D2)", () => {
+  test("R2-A. the reset/disposal publication always retires", () => {
+    const decision = compareRenderRetirement(null, null) as Record<string, unknown>;
+    expect(decision).toEqual({ kind: "reset_publication", retire: true });
+    expect(Object.isFrozen(decision)).toBe(true);
+  });
+
+  test("R2-B. a complete-but-unusable derivation retires (duplicate execution on complete streams)", () => {
+    const dupDoc = identityPageDocument();
+    const records = dupDoc.records as Record<string, unknown>[];
+    const execution = records.find((record) => record.record === "execution_agent" && record.index === 2)!;
+    records.push(JSON.parse(JSON.stringify(execution)));
+    let merged = createLifecycleHistoryState(COMPARE_RUN_ID, REVISION);
+    merged = applyBindingsPage(merged, parseExecutionBindingsDocument(bindingsPageDocument() as never, COMPARE_RUN_ID), 0);
+    merged = applyIdentityPage(merged, parseIdentityDocument(dupDoc as never, COMPARE_RUN_ID), 0);
+    const derived = deriveLifecycleHistory(merged as never, true) as {
+      complete: boolean;
+      error: { reason: string } | null;
+    };
+    expect(derived.complete).toBe(false);
+    expect(derived.error?.reason).toBe("duplicate_execution");
+    const decision = compareRenderRetirement(merged as never, derived as never) as Record<string, unknown>;
+    expect(decision).toEqual({ kind: "unusable_derivation", retire: true });
+    expect(Object.isFrozen(decision)).toBe(true);
+  });
+
+  test("R2-C. a contract error on still-incomplete streams never retires (P9 retention semantics)", () => {
+    // an identity page carrying an iteration whose generation has not
+    // arrived yet, with the bindings stream never loaded: the streams
+    // are loaded-but-incomplete and the derivation carries the typed
+    // orphan_iteration contract error — the render path reaches the
+    // error branch, and the owner must refuse the retirement
+    const iterationRecord = (identityPageDocument().records as Record<string, unknown>[]).find(
+      (record) => record.record === "iteration",
+    )!;
+    const orphanDoc = {
+      schema_version: 1,
+      kind: "identity",
+      run_id: COMPARE_RUN_ID,
+      revision: REVISION,
+      after: 0,
+      records: [JSON.parse(JSON.stringify(iterationRecord))],
+      next_after: 1,
+    };
+    let merged = createLifecycleHistoryState(COMPARE_RUN_ID, REVISION);
+    merged = applyIdentityPage(merged, parseIdentityDocument(orphanDoc as never, COMPARE_RUN_ID), 0);
+    const derived = deriveLifecycleHistory(merged as never, true) as {
+      complete: boolean;
+      error: { reason: string } | null;
+    };
+    expect(derived.complete).toBe(false);
+    expect(derived.error?.reason).toBe("orphan_iteration");
+    const decision = compareRenderRetirement(merged as never, derived as never) as Record<string, unknown>;
+    expect(decision).toEqual({ kind: "unusable_derivation", retire: false });
+    expect(Object.isFrozen(decision)).toBe(true);
+  });
+
+  test("R2-D. a clean complete derivation never retires", () => {
+    const derived = derivedView() as { error: unknown };
+    expect(derived.error).toBeNull();
+    let merged = createLifecycleHistoryState(COMPARE_RUN_ID, REVISION);
+    merged = applyBindingsPage(merged, parseExecutionBindingsDocument(bindingsPageDocument() as never, COMPARE_RUN_ID), 0);
+    merged = applyIdentityPage(merged, parseIdentityDocument(identityPageDocument() as never, COMPARE_RUN_ID), 0);
+    expect(compareRenderRetirement(merged as never, derived as never)).toEqual({ kind: "none", retire: false });
   });
 });
