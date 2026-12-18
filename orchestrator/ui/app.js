@@ -6985,11 +6985,31 @@ export function deriveIterationComparison(derived, selection) {
   if (derived["error"] !== null && derived["error"] !== undefined) {
     throw new UiContractError(derived["error"]["reason"] ?? "invalid_shape");
   }
+  // the completeness gate (corrective C2): an incomplete stream basis
+  // never derives a comparison — a partial history is a typed refusal,
+  // never a successful partial derivation
+  if (derived["complete"] !== true) {
+    throw new UiContractError("incomplete_history");
+  }
   if (selection["runId"] !== derived["runId"] || selection["revision"] !== derived["revision"]) {
     throw new UiContractError("pin_disagreement");
   }
   const cardFor = (generationIndex) =>
     derived["generations"].find((entry) => entry.generation.index === generationIndex) ?? null;
+  /** The durable decision result projection (corrective C3-A): a
+   * non-selected recorded outcome is transferred verbatim — `uncovered`,
+   * `inconsistent_facts` and `invalid_facts` are real durable outcomes,
+   * never collapsed into a null. Only the absent durable result
+   * (a producer-coherent in-flight execution) contributes null. */
+  const decisionProjection = (result) => {
+    if (result === null) {
+      return { status: null, outcome: null };
+    }
+    return {
+      status: result.status,
+      outcome: result.status === "selected" ? result.outcome : result.status,
+    };
+  };
   const side = (pair) => {
     if (!isRecord(pair) || typeof pair["generation"] !== "number" || typeof pair["iteration"] !== "number") {
       throw new UiContractError("unknown_pair");
@@ -7002,22 +7022,41 @@ export function deriveIterationComparison(derived, selection) {
     if (iteration === undefined) {
       throw new UiContractError("unknown_pair");
     }
+    // the ordered per-side execution projection (corrective C3-B): the
+    // model owns the side's execution membership in ascending
+    // execution_index order with the frozen per-execution data (task
+    // identity, decision result, child ids) — the DOM adapter renders
+    // this projection and never re-derives the membership
     const executions = card.executions
       .filter((view) => view.binding !== null && view.binding.iterationIndex === pair["iteration"])
-      .sort((left, right) => left.record.index - right.record.index);
+      .sort((left, right) => left.record.index - right.record.index)
+      .map((view) => {
+        const stageTask = view.record.stageTask;
+        return Object.freeze({
+          executionIndex: view.record.index,
+          executionType: view.record.type,
+          stateId: view.record.stateId,
+          task:
+            stageTask !== undefined && stageTask !== null
+              ? Object.freeze({ taskId: stageTask.taskId, taskRevision: stageTask.taskRevision })
+              : null,
+          decision: view.record.record === "execution_decision" ? Object.freeze(decisionProjection(view.record.result)) : null,
+          childIds: Object.freeze([
+            ...view.activeConstraints.map((constraint) => constraint.id),
+            ...view.violatedRelations.map((relation) => relation.id),
+          ]),
+        });
+      });
     const tasks = [];
     const taskSeen = new Set();
     const decisionOutcomes = [];
-    for (const view of executions) {
-      const stageTask = view.record.stageTask;
-      if (stageTask !== undefined && stageTask !== null && !taskSeen.has(`${stageTask.taskId}:${stageTask.taskRevision}`)) {
-        taskSeen.add(`${stageTask.taskId}:${stageTask.taskRevision}`);
-        tasks.push({ taskId: stageTask.taskId, taskRevision: stageTask.taskRevision });
+    for (const entry of executions) {
+      if (entry.task !== null && !taskSeen.has(`${entry.task.taskId}:${entry.task.taskRevision}`)) {
+        taskSeen.add(`${entry.task.taskId}:${entry.task.taskRevision}`);
+        tasks.push({ taskId: entry.task.taskId, taskRevision: entry.task.taskRevision });
       }
-      if (view.record.record === "execution_decision") {
-        decisionOutcomes.push(
-          view.record.result !== null && view.record.result.status === "selected" ? view.record.result.outcome : null,
-        );
+      if (entry.decision !== null) {
+        decisionOutcomes.push(entry.decision.outcome);
       }
     }
     const grants = [];
@@ -7031,6 +7070,18 @@ export function deriveIterationComparison(derived, selection) {
     return {
       generationIndex: pair["generation"],
       iterationIndex: pair["iteration"],
+      generation: {
+        index: card.generation.index,
+        templateId: card.generation.templateId,
+        planSha256: card.generation.planSha256,
+        initialBudget: card.generation.initialBudget,
+        openedTransitionCount: card.generation.openedTransitionCount,
+      },
+      closed:
+        iteration.closed === null
+          ? null
+          : { by: iteration.closed.by, waitIndex: iteration.closed.waitIndex ?? null, closedTransitionCount: iteration.closed.closedTransitionCount },
+      executions,
       tasks,
       decisionOutcomes,
       grants,
@@ -7223,6 +7274,11 @@ export function createLifecycleHistoryViewer(io) {
         return;
       }
       if (state["pin"] !== revision) {
+        // the revision-change invalidation (r2.1 §1 I2): the coherent
+        // retirement fires at the trigger itself — with or without an
+        // applied selection, the staged drafts never survive a pin
+        // change into the restarted streams
+        retireCompareSelection();
         identityTransport.invalidate();
         bindingsTransport.invalidate();
         state = createLifecycleHistoryState(runId, revision);
@@ -10563,7 +10619,7 @@ function inspectRun(runId) {
   // surface is cleared before any fetch of the new run — the viewer
   // and its in-flight stream requests are never touched here
   if (runId !== previousSelectedRun) {
-    compareOwner.retire();
+    retireCompareSelection();
     renderComparePlaceholder();
   }
   applySchedulerEffect(scheduler.takeOverInspect(runId));
@@ -11274,7 +11330,7 @@ function resetLifecycleHistoryDom() {
   // the run-change reset also clears the compare surface (r2.1 §1 I5):
   // the selectors come back empty, Apply stays disabled and the
   // applied selection is retired (the retention prohibition)
-  compareOwner.retire();
+  retireCompareSelection();
   renderComparePlaceholder();
 }
 
@@ -12031,6 +12087,30 @@ const compareOwner = createCompareSelectionOwner();
  * Apply and validated on every change event. */
 const lhCompareDraft = { a: null, b: null };
 
+/** The coherent compare retirement (r2.1 §1 I1–I5, §2.2): the applied
+ * selection AND the staged drafts are dropped together. A retired
+ * comparison never leaves drafts behind that a later clean render would
+ * silently restore into the selectors, and a retired draft never
+ * resurrects a selection the invalidation already destroyed. */
+function retireCompareSelection() {
+  compareOwner.retire();
+  lhCompareDraft.a = null;
+  lhCompareDraft.b = null;
+}
+
+/** The revision/run drift gate of the applied comparison (r2.1 §1 I2):
+ * one coherent retirement whenever the applied selection no longer
+ * matches the authoritative run or pin. Returns the surviving
+ * selection (null after a retirement). */
+function invalidateCompareForState(state) {
+  const selection = compareOwner.selection();
+  if (selection !== null && (selection.runId !== state.runId || selection.revision !== state.pin)) {
+    retireCompareSelection();
+    return null;
+  }
+  return selection;
+}
+
 /** The choice map of the derived generations (r2.1 §4.3): one entry per
  * (generation, iteration) pair of the loaded history, keyed by the
  * `g<generation>i<iteration>` pair key in derivation order. */
@@ -12086,99 +12166,97 @@ function populateCompareSelects(choiceMap) {
   }
 }
 
-/** The feedback note of the not-applied compare surface: the default
- * invitation, or the typed draft refusal of the current draft. */
+/** The draft feedback text of the compare surface (corrective C4): the
+ * typed draft refusal of the current draft, the readiness line only for
+ * a fully valid draft, or the default invitation — an empty or
+ * one-sided draft is never advertised as ready. The applied-surface
+ * note and the not-applied note share this single owner. */
+function compareDraftNoteText(choiceMap) {
+  if (lhCompareDraft.a === null && lhCompareDraft.b === null) {
+    return "Select two iterations of the same stage template and press Apply.";
+  }
+  try {
+    if (compareOwner.validateDraft({ a: lhCompareDraft.a, b: lhCompareDraft.b }, choiceMap).ok === true) {
+      return "Ready to compare. Press Apply.";
+    }
+  } catch (error) {
+    const refusal = error instanceof UiContractError ? error.reason : null;
+    if (refusal === "same_pair") {
+      return "Select two different iterations.";
+    }
+    if (refusal === "template_mismatch") {
+      return "The selected iterations use different templates.";
+    }
+    if (refusal === "unknown_pair") {
+      return "One of the selected iterations is not available in the loaded history.";
+    }
+  }
+  return "Select two iterations of the same stage template and press Apply.";
+}
+
+/** The feedback note of the not-applied compare surface: the shared
+ * draft feedback text of the current draft. */
 function renderCompareNote(container, choiceMap) {
   container.replaceChildren();
   const note = document.createElement("p");
-  let text = "Select two iterations of the same stage template and press Apply.";
-  if (lhCompareDraft.a !== null || lhCompareDraft.b !== null) {
-    let refusal = null;
-    try {
-      compareOwner.validateDraft({ a: lhCompareDraft.a, b: lhCompareDraft.b }, choiceMap);
-      text = "Ready to compare. Press Apply.";
-    } catch (error) {
-      refusal = error instanceof UiContractError ? error.reason : null;
-    }
-    if (refusal === "same_pair") {
-      text = "Select two different iterations.";
-    } else if (refusal === "template_mismatch") {
-      text = "The selected iterations use different templates.";
-    } else if (refusal === "unknown_pair") {
-      text = "One of the selected iterations is not available in the loaded history.";
-    }
-  }
-  note.textContent = text;
+  note.textContent = compareDraftNoteText(choiceMap);
   container.appendChild(note);
 }
 
 /** The per-execution line of one compare side (r2.1 §6.2): one line per
  * execution combining its identity, its task, its recorded decision
- * outcome and its decision child ids. */
-function compareExecutionValue(view) {
-  const execution = view.record;
-  let value = `${execution.index} · ${execution.type} ${execution.stateId}`;
-  if (execution.stageTask !== undefined && execution.stageTask !== null) {
-    value += ` · task ${execution.stageTask.taskId} r${execution.stageTask.taskRevision}`;
+ * outcome and its decision child ids. The line is rendered from the
+ * model-owned execution projection (corrective C3) — never re-derived
+ * from the generation card. */
+function compareExecutionValue(entry) {
+  let value = `${entry.executionIndex} · ${entry.executionType} ${entry.stateId}`;
+  if (entry.task !== null) {
+    value += ` · task ${entry.task.taskId} r${entry.task.taskRevision}`;
   }
-  if (execution.record === "execution_decision") {
-    if (execution.result === null) {
+  if (entry.decision !== null) {
+    if (entry.decision.outcome === null) {
       value += " · no recorded outcome";
-    } else if (execution.result.status === "selected") {
-      value += ` · decision ${execution.result.outcome}`;
     } else {
-      value += ` · decision ${execution.result.status}`;
+      value += ` · decision ${entry.decision.outcome}`;
     }
   }
-  for (const constraint of view.activeConstraints) {
-    value += ` · ${constraint.id}`;
-  }
-  for (const relation of view.violatedRelations) {
-    value += ` · ${relation.id}`;
+  for (const id of entry.childIds) {
+    value += ` · ${id}`;
   }
   return value;
 }
 
 /** The applied comparison (r2.1 §6.2): the two side boxes of the
  * selected iterations, each scoped to exactly its own generation and
- * iteration, plus the plan-revision note outside the side boxes. */
-function renderAppliedComparison(container, derived, comparison) {
+ * iteration, plus the plan-revision note outside the side boxes. Every
+ * side is rendered exclusively from the model-owned comparison
+ * projection (corrective C3) — the derived lifecycle view is not read
+ * here again. */
+function renderAppliedComparison(container, comparison) {
   container.replaceChildren();
-  const cardFor = (generationIndex) =>
-    derived.generations.find((card) => card.generation.index === generationIndex) ?? null;
   const renderSide = (label, side) => {
     const box = document.createElement("div");
     box.className = "lh-compare-side";
     const heading = document.createElement("h5");
     heading.textContent = `${label}: Generation ${side.generationIndex} · iteration ${side.iterationIndex}`;
     box.appendChild(heading);
-    const card = cardFor(side.generationIndex);
-    if (card !== null) {
-      const iteration = card.iterations.find((entry) => entry.index === side.iterationIndex) ?? null;
-      kvLine(box, "generation plan", digestShorthand(card.generation.planSha256));
-      kvLine(box, "generation budget", String(card.generation.initialBudget));
-      kvLine(box, "generation opened at", String(card.generation.openedTransitionCount));
-      const closure = document.createElement("div");
-      closure.className = "lh-closure";
-      closure.textContent =
-        iteration === null || iteration.closed === null ? "open" : `closed ${closureText(iteration.closed, "")}`;
-      box.appendChild(closure);
-      for (const view of card.executions) {
-        if (view.binding !== null && view.binding.iterationIndex === side.iterationIndex) {
-          kvLine(box, "execution", compareExecutionValue(view));
-        }
-      }
-      for (const grant of side.grants) {
-        const waitIndex =
-          iteration !== null && iteration.closed !== null && iteration.closed.waitIndex != null
-            ? ` (wait ${iteration.closed.waitIndex})`
-            : "";
-        kvLine(
-          box,
-          "grant",
-          `+${grant.additionalIterations} additional iteration${grant.additionalIterations === 1 ? "" : "s"}${waitIndex}`,
-        );
-      }
+    kvLine(box, "generation plan", digestShorthand(side.generation.planSha256));
+    kvLine(box, "generation budget", String(side.generation.initialBudget));
+    kvLine(box, "generation opened at", String(side.generation.openedTransitionCount));
+    const closure = document.createElement("div");
+    closure.className = "lh-closure";
+    closure.textContent = side.closed === null ? "open" : `closed ${closureText(side.closed, "")}`;
+    box.appendChild(closure);
+    for (const entry of side.executions) {
+      kvLine(box, "execution", compareExecutionValue(entry));
+    }
+    for (const grant of side.grants) {
+      const waitIndex = side.closed !== null && side.closed.waitIndex != null ? ` (wait ${side.closed.waitIndex})` : "";
+      kvLine(
+        box,
+        "grant",
+        `+${grant.additionalIterations} additional iteration${grant.additionalIterations === 1 ? "" : "s"}${waitIndex}`,
+      );
     }
     container.appendChild(box);
   };
@@ -12200,20 +12278,17 @@ function renderCompareCards(derived) {
   }
   // the stale-run gate (r2.1 §1 I1): a stream publication of a run that
   // is no longer the selected run renders nothing into the compare
-  // surface (a late settlement must never repopulate a retired view)
+  // surface (a late settlement must never repopulate a retired view);
+  // the retirement itself belongs to the run-switch path (I1), never to
+  // a late publication of the abandoned run
   if (state.runId !== selectedRunId) {
     renderComparePlaceholder();
     return;
   }
-  const selection = compareOwner.selection();
   // the revision-drift gate (r2.1 §1 I2): an applied selection whose
   // pin no longer matches the authoritative state is retired before
   // any render
-  if (selection !== null && (selection.runId !== state.runId || selection.revision !== state.pin)) {
-    compareOwner.retire();
-    renderComparePlaceholder();
-    return;
-  }
+  const selection = invalidateCompareForState(state);
   const complete = derived.complete === true && derived.error === null;
   const choiceMap = complete ? compareChoiceMap(derived) : {};
   populateCompareSelects(choiceMap);
@@ -12226,6 +12301,19 @@ function renderCompareCards(derived) {
     }
   }
   applyButton.disabled = !draftValid;
+  if (!complete) {
+    // the completeness presentation gate (corrective C2): an incomplete
+    // snapshot never reaches the comparison derivation — the rendered
+    // sides are retired for the transient (the r2.1 §1 P9 presentation
+    // retirement) while the stored selection is preserved; the
+    // completion at the same pin re-renders the comparison without a
+    // new Apply
+    container.replaceChildren();
+    const note = document.createElement("p");
+    note.textContent = "Select two iterations of the same stage template and press Apply.";
+    container.appendChild(note);
+    return;
+  }
   if (selection === null) {
     renderCompareNote(container, choiceMap);
     return;
@@ -12240,7 +12328,15 @@ function renderCompareCards(derived) {
     renderComparePlaceholder();
     return;
   }
-  renderAppliedComparison(container, derived, comparison);
+  renderAppliedComparison(container, comparison);
+  // the applied-surface draft feedback (corrective C4): the note is
+  // rendered WITH the applied sides — the draft refusal of a later
+  // invalid draft is presented above the preserved sides, never hidden
+  // behind the applied selection
+  const note = document.createElement("p");
+  note.id = "lh-compare-note";
+  note.textContent = compareDraftNoteText(choiceMap);
+  container.appendChild(note);
 }
 
 function renderHistorical(container, derived) {
@@ -12308,6 +12404,13 @@ function renderLifecycleHistory(state) {
     return;
   }
   if (state === null) {
+    // the reset/dispose publication (r2.1 §1 I1/I8): the coherent
+    // retirement of the applied selection and the staged drafts, plus
+    // the synchronous presentation clear — a run switch or a dispose
+    // can never leave a retired comparison's drafts behind for a later
+    // clean render to restore
+    retireCompareSelection();
+    renderComparePlaceholder();
     return;
   }
   const identity = state.identity;
@@ -12322,7 +12425,7 @@ function renderLifecycleHistory(state) {
   // before any render
   const appliedSelection = compareOwner.selection();
   if (appliedSelection !== null && (appliedSelection.runId !== state.runId || appliedSelection.revision !== state.pin)) {
-    compareOwner.retire();
+    retireCompareSelection();
   }
   const status = document.getElementById("lh-status");
   status.textContent = "";
@@ -12333,7 +12436,7 @@ function renderLifecycleHistory(state) {
     document.getElementById("lh-bindings-load-more").hidden = true;
     // the stream-failure retirement (r2.1 §1 I3): a failed stream
     // retires the applied comparison and clears the compare surface
-    compareOwner.retire();
+    retireCompareSelection();
     renderComparePlaceholder();
     return;
   }
@@ -12356,6 +12459,15 @@ function renderLifecycleHistory(state) {
     note.textContent = `contract: ${derived.error.reason} — the placement between the streams failed; reload both streams.`;
     iterations.appendChild(note);
     document.getElementById("lh-reload").hidden = false;
+    if (streamComplete(state.identity) && streamComplete(state.bindings)) {
+      // the unusable-derivation retirement (r2.1 §1.3): a derivation the
+      // consumer cannot use on COMPLETE streams — a typed integrity
+      // failure — retires the stored comparison with the presentation,
+      // so a later clean reload can never resurrect the destroyed
+      // selection. A contract error on still-incomplete streams stays a
+      // transient presentation failure (the P9 retention semantics).
+      retireCompareSelection();
+    }
     renderComparePlaceholder();
     return;
   }
@@ -13261,7 +13373,7 @@ function boot() {
     // the explicit reload retires the applied comparison (r2.1 §1 I4)
     // before the streams restart, so a completed reload can never
     // resurrect the destroyed selection
-    compareOwner.retire();
+    retireCompareSelection();
     if (lifecycleHistoryViewer !== null) {
       lifecycleHistoryViewer.reload();
     }
@@ -13353,27 +13465,11 @@ function boot() {
       applyButton.disabled = true;
       return;
     }
-    const selection = compareOwner.selection();
-    if (selection !== null && (selection.runId !== state.runId || selection.revision !== state.pin)) {
-      compareOwner.retire();
-      renderComparePlaceholder();
-      return;
-    }
-    const derived = deriveLifecycleHistory(state, lifecycleHistoryTerminal);
-    const usable = derived.error === null && derived.complete === true;
-    const choiceMap = usable ? compareChoiceMap(derived) : {};
-    let draftValid = false;
-    if (usable && lhCompareDraft.a !== null && lhCompareDraft.b !== null) {
-      try {
-        draftValid = compareOwner.validateDraft({ a: lhCompareDraft.a, b: lhCompareDraft.b }, choiceMap).ok === true;
-      } catch {
-        draftValid = false;
-      }
-    }
-    applyButton.disabled = !draftValid;
-    if (selection === null) {
-      renderCompareNote(document.getElementById("lh-compare"), choiceMap);
-    }
+    // the single presentation owner (corrective C2/C4): the draft change
+    // re-presents the whole compare surface through the same render path
+    // — the incomplete-window gate, the drift retirement and the applied
+    // feedback note are shared with the stream render, never duplicated
+    renderCompareCards(deriveLifecycleHistory(state, lifecycleHistoryTerminal));
   };
   for (const id of ["lh-compare-a", "lh-compare-b"]) {
     document.getElementById(id).addEventListener("change", () => {
@@ -13391,6 +13487,10 @@ function boot() {
     if (state === null || state.runId !== selectedRunId) {
       return;
     }
+    // the drift gate (r2.1 §1 I2) runs before any Apply: a selection
+    // that no longer matches the authoritative run or pin is retired
+    // coherently before the new selection is stored
+    invalidateCompareForState(state);
     const derived = deriveLifecycleHistory(state, lifecycleHistoryTerminal);
     if (derived.error !== null || derived.complete !== true) {
       return;

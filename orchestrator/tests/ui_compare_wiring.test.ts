@@ -5,7 +5,7 @@ import { projectPipelineV2IdentityPage } from "../src/pipeline_v2_identity.ts";
 import { projectPipelineV2ExecutionBindings } from "../src/pipeline_v2_execution_bindings.ts";
 import { apply } from "./pipeline_v2_commit_history_fixture.ts";
 import { COMPARE_RUN_ID, lifecycleCompareCommands, lifecycleCompareNullResultCommands } from "./pipeline_v2_commit_history_compare_fixture.ts";
-import { createExecutionBindingsTransport, createIdentityTransport, createLifecycleHistoryViewer } from "../ui/app.js";
+import { createExecutionBindingsTransport, createIdentityTransport, createLifecycleHistoryViewer, applyBindingsPage, applyIdentityPage, createLifecycleHistoryState, deriveIterationComparison, deriveLifecycleHistory, parseExecutionBindingsDocument, parseIdentityDocument } from "../ui/app.js";
 
 /**
  * The wiring battery of the S5 corrective overlay (r2.1 §1, reviewer
@@ -1393,5 +1393,357 @@ describe("ui compare wiring: retirement, selection owner and comparison scope", 
     // the unchanged production cursor validation ACCEPTS it: the identity
     // stream completes and the lifecycle section reports full completion
     expect(await waitComplete(harness)).toBe(true);
+  });
+});
+
+/**
+ * The corrective-round-1 wiring battery (reviewer C1–C4): draft lifetime
+ * and retirement (C1), the incomplete-basis presentation gate (C2), the
+ * model-owned ordered execution projection in the DOM (C3) and the draft
+ * feedback contract (C4). Every case drives the REAL app.js under the
+ * fake DOM through real change events and real request-aware probes.
+ */
+describe("ui compare wiring: corrective round 1 (C1–C4)", () => {
+  /** The exact execution-index sequence of one side, parsed from its
+   * rendered lines WITHOUT sorting — the rendered order itself is the
+   * assertion (C3-B). */
+  const executionIndexesInOrder = (side: CompareSide | null): number[] => {
+    if (side === null) return [];
+    return side.lines
+      .filter((line) => line.startsWith("execution "))
+      .map((line) => Number((/^execution (\d+)/.exec(line) ?? [])[1]))
+      .filter((value) => Number.isInteger(value));
+  };
+
+  test("c21 (C1): unapplied drafts do not survive a run switch — B's completed streams restore nothing", async () => {
+    const probe = makeProbe({ runs: [RUN, RUN_B] });
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    harness.element("lh-identity-load-more").click();
+    expect(await waitComplete(harness)).toBe(true);
+    // drafts staged WITHOUT any Apply
+    selectPair(harness, "g1i2", "g2i1");
+    await Bun.sleep(5);
+    expect(harness.element("lh-compare-a").value).toBe("g1i2");
+    // the run switch drops the drafts with the selection
+    harness.clickRunInspect(1);
+    await Bun.sleep(5);
+    // run B's streams complete on their own initial GETs
+    expect(await waitComplete(harness)).toBe(true);
+    expect(harness.element("lh-compare-a").value).toBe("");
+    expect(harness.element("lh-compare-b").value).toBe("");
+    expect(applyDisabled(harness)).toBe(true);
+    expect(compareSides(harness)).toEqual([]);
+  });
+
+  test("c22 (C1): unapplied drafts do not survive a revision change of the same run", async () => {
+    const nullState = apply(lifecycleCompareNullResultCommands());
+    const probe = makeProbe({
+      terminalRuns: [{ revision: nullState.revision }, { revision: REVISION }],
+      recordsByRevision: [
+        {
+          revision: nullState.revision,
+          identity: projectPipelineV2IdentityPage(nullState, { after: 0, limit: 200, revision: nullState.revision }).records as unknown[],
+          bindings: projectPipelineV2ExecutionBindings(nullState, { after: 0, limit: 200 }).records as unknown[],
+        },
+        {
+          revision: REVISION,
+          identity: identityRecords,
+          bindings: bindingRecords,
+        },
+      ],
+    });
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    expect(await waitComplete(harness)).toBe(true);
+    selectPair(harness, "g1i2", "g2i1");
+    await Bun.sleep(5);
+    expect(harness.element("lh-compare-a").value).toBe("g1i2");
+    // the second applied inspect moves the pin to revision 112: the
+    // drafts staged at revision 107 must not survive it (the wait for
+    // the new pin is explicit — the stale "Streams complete." status of
+    // the old pin must never satisfy the completion wait)
+    harness.click("inspect-selected");
+    expect(
+      await waitUntil(() => lhSectionText(harness).some((line) => line.includes("revision 112"))),
+    ).toBe(true);
+    expect(await waitComplete(harness)).toBe(true);
+    expect(harness.element("lh-compare-a").value).toBe("");
+    expect(harness.element("lh-compare-b").value).toBe("");
+    expect(applyDisabled(harness)).toBe(true);
+    expect(compareSides(harness)).toEqual([]);
+  });
+
+  test("c23 (C1): unapplied drafts do not survive an explicit history reload", async () => {
+    const probe = makeProbe({});
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    harness.element("lh-identity-load-more").click();
+    expect(await waitComplete(harness)).toBe(true);
+    selectPair(harness, "g1i2", "g2i1");
+    await Bun.sleep(5);
+    expect(harness.element("lh-compare-a").value).toBe("g1i2");
+    harness.element("lh-reload").click();
+    expect(await waitComplete(harness)).toBe(true);
+    expect(harness.element("lh-compare-a").value).toBe("");
+    expect(harness.element("lh-compare-b").value).toBe("");
+    expect(applyDisabled(harness)).toBe(true);
+    expect(compareSides(harness)).toEqual([]);
+  });
+
+  test("c24 (C1): an applied comparison plus later drafts are fully dropped by the production reset path and never restored", async () => {
+    const probe = makeProbe({ runs: [RUN, RUN_B] });
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    await renderComparison(probe, harness);
+    expect(compareSides(harness).length).toBe(2);
+    // draft selection AFTER the applied comparison (the exact C1
+    // scenario 4 shape)
+    selectPair(harness, "g1i2", "g2i1");
+    await Bun.sleep(5);
+    // the production reset path: the run switch fires the viewer's
+    // reset() (publishing null through renderLifecycleHistory) AND the
+    // run-change DOM reset — both must retire the selection AND the
+    // drafts
+    harness.clickRunInspect(1);
+    expect(compareSides(harness)).toEqual([]);
+    expect(await waitComplete(harness)).toBe(true);
+    expect(harness.element("lh-compare-a").value).toBe("");
+    expect(harness.element("lh-compare-b").value).toBe("");
+    expect(applyDisabled(harness)).toBe(true);
+    // returning to the original run restores nothing either
+    harness.clickRunInspect(0);
+    harness.element("lh-identity-load-more").click();
+    expect(await waitComplete(harness)).toBe(true);
+    expect(harness.element("lh-compare-a").value).toBe("");
+    expect(harness.element("lh-compare-b").value).toBe("");
+    expect(applyDisabled(harness)).toBe(true);
+    expect(compareSides(harness)).toEqual([]);
+  });
+
+  test("c25 (C2 guard): an incomplete snapshot never renders comparison content and the completion restores the full flow", async () => {
+    // green-before GUARD pin: the C2 presentation gate must keep the
+    // mid-pagination window free of any comparison content (no sides,
+    // no execution lines, no decision outcomes) while the stored
+    // selection is never retired by an incomplete render — the
+    // completion at the same pin restores the options and the full flow
+    // without any invalidation trigger. (The direct refusal of an
+    // incomplete basis is pinned at the model level, C2-1/C2-2.)
+    const probe = makeProbe({ incompleteFrom: REVISION });
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    // the mid-pagination window: identity page 1 merged, bindings
+    // complete — an honestly incomplete snapshot at the live pin
+    expect(lhStatus(harness)).toBe("Waiting for more stream pages.");
+    expect(compareSides(harness)).toEqual([]);
+    expect(lhSectionText(harness).some((line) => /^execution \d+/.test(line) && line.includes("decision "))).toBe(false);
+    expect(applyDisabled(harness)).toBe(true);
+    // the explicit continuation completes both streams at the same pin
+    harness.element("lh-identity-load-more").click();
+    expect(await waitComplete(harness)).toBe(true);
+    expect(optionValues(harness)).toEqual(["g1i1", "g1i2", "g2i1"]);
+    // the full flow is restored: a valid pair applies and renders both
+    // sides without any second inspect or reload
+    selectPair(harness, "g1i1", "g2i1");
+    harness.element("lh-compare-apply").click();
+    await Bun.sleep(5);
+    expect(compareSides(harness).length).toBe(2);
+  });
+
+  test("c26 (C1 §1.3): a complete but unusable derivation retires the stored comparison — recovery never resurrects it", async () => {
+    const probe = makeProbe({});
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    await renderComparison(probe, harness);
+    expect(compareSides(harness).length).toBe(2);
+    // a duplicated execution record makes the completed derivation
+    // unusable (typed integrity error on complete streams)
+    probe.identityTransform = (doc: Record<string, unknown>): Record<string, unknown> => {
+      const records = doc.records as Record<string, unknown>[];
+      const execution = records.find((record) => record.record === "execution_agent" && record.index === 2)!;
+      records.push(JSON.parse(JSON.stringify(execution)));
+      return doc;
+    };
+    harness.element("lh-reload").click();
+    expect(
+      await waitUntil(() => lhSectionText(harness).some((line) => line.includes("contract: duplicate_execution"))),
+    ).toBe(true);
+    expect(compareSides(harness)).toEqual([]);
+    // the honest recovery: a clean reload must NOT resurrect the
+    // destroyed selection — the unusable derivation retired it
+    probe.identityTransform = null;
+    harness.element("lh-reload").click();
+    await Bun.sleep(50);
+    console.log("DBG-C26 status:", JSON.stringify(lhStatus(harness)), JSON.stringify(lhSectionText(harness).filter((l) => l.includes("stream:") || l.includes("contract")).slice(0, 4)));
+    expect(await waitComplete(harness)).toBe(true);
+    expect(compareSides(harness)).toEqual([]);
+    expect(harness.element("lh-compare-a").value).toBe("");
+    expect(applyDisabled(harness)).toBe(true);
+  });
+
+  test("c27 (C4): a one-sided draft is never advertised as ready", async () => {
+    const probe = makeProbe({});
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    harness.element("lh-identity-load-more").click();
+    expect(await waitComplete(harness)).toBe(true);
+    // only side A is selected; side B stays empty
+    harness.element("lh-compare-a").value = "g1i1";
+    harness.element("lh-compare-a").dispatch("change");
+    await Bun.sleep(5);
+    expect(feedbackLine(harness, "Ready to compare. Press Apply.")).toBe(false);
+    expect(applyDisabled(harness)).toBe(true);
+    expect(compareSides(harness)).toEqual([]);
+  });
+
+  test("c28 (C4): the same-pair refusal is presented above the PRESERVED applied sides", async () => {
+    const probe = makeProbe({});
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    await renderComparison(probe, harness);
+    expect(compareSides(harness).length).toBe(2);
+    // change the drafts to the same iteration on both sides
+    selectPair(harness, "g1i1", "g1i1");
+    await Bun.sleep(5);
+    expect(feedbackLine(harness, "Select two different iterations.")).toBe(true);
+    expect(applyDisabled(harness)).toBe(true);
+    // the last valid applied sides are preserved while editing drafts
+    expect(compareSides(harness).length).toBe(2);
+    // and the invalid draft never replaces the applied comparison
+    harness.element("lh-compare-apply").click();
+    await Bun.sleep(5);
+    expect(compareSides(harness).length).toBe(2);
+  });
+
+  test("c29 (C4): the cross-template refusal is presented above the PRESERVED applied sides", async () => {
+    // the mixed-template document makes generation 2 carry another
+    // template, so a valid same-template pair exists (g1i1 vs g1i2)
+    // while the later draft pair g1i1 vs g2i1 is genuinely cross-template
+    const mixedTemplate = (doc: Record<string, unknown>): Record<string, unknown> => {
+      const records = doc.records as Record<string, unknown>[];
+      const generation = records.find((record) => record.record === "generation" && record.index === 2) as { template_id: string };
+      generation.template_id = "staging";
+      return doc;
+    };
+    const probe = makeProbe({});
+    probe.identityTransform = mixedTemplate;
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    harness.element("lh-identity-load-more").click();
+    expect(await waitComplete(harness)).toBe(true);
+    selectPair(harness, "g1i1", "g1i2");
+    harness.element("lh-compare-apply").click();
+    await Bun.sleep(5);
+    expect(compareSides(harness).length).toBe(2);
+    // change the drafts to the cross-template pair
+    selectPair(harness, "g1i1", "g2i1");
+    await Bun.sleep(5);
+    expect(feedbackLine(harness, "different templates")).toBe(true);
+    expect(applyDisabled(harness)).toBe(true);
+    expect(compareSides(harness).length).toBe(2);
+    harness.element("lh-compare-apply").click();
+    await Bun.sleep(5);
+    expect(compareSides(harness).length).toBe(2);
+  });
+
+  test("c30 (C3-B): the rendered execution order is the ascending model projection, asserted WITHOUT sorting", async () => {
+    const probe = makeProbe({});
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    harness.element("lh-identity-load-more").click();
+    expect(await waitComplete(harness)).toBe(true);
+    selectPair(harness, "g1i1", "g2i1");
+    harness.element("lh-compare-apply").click();
+    await Bun.sleep(5);
+    const sideA = sideFor(harness, "Side A", "Generation 1", "iteration 1");
+    const sideB = sideFor(harness, "Side B", "Generation 2", "iteration 1");
+    expect(executionIndexesInOrder(sideA)).toEqual([2, 3, 4, 5]);
+    expect(executionIndexesInOrder(sideB)).toEqual([11, 12, 13]);
+    // the second pair's sides as well
+    selectPair(harness, "g1i1", "g1i2");
+    harness.element("lh-compare-apply").click();
+    await Bun.sleep(5);
+    const sideA2 = sideFor(harness, "Side A", "Generation 1", "iteration 1");
+    const sideB2 = sideFor(harness, "Side B", "Generation 1", "iteration 2");
+    expect(executionIndexesInOrder(sideA2)).toEqual([2, 3, 4, 5]);
+    expect(executionIndexesInOrder(sideB2)).toEqual([6, 7, 8, 9]);
+  });
+
+  test("c31 (C3): the rendered sides agree with the model projection exactly (single ownership)", async () => {
+    interface ProjectionEntry {
+      readonly executionIndex: number;
+      readonly task: { readonly taskId: string; readonly taskRevision: number } | null;
+      readonly decision: { readonly outcome: string | null } | null;
+      readonly childIds: readonly string[];
+    }
+    let merged = createLifecycleHistoryState(RUN, REVISION);
+    merged = applyBindingsPage(
+      merged,
+      parseExecutionBindingsDocument(
+        { schema_version: 1, kind: "execution_bindings", run_id: RUN, revision: REVISION, after: 0, records: JSON.parse(JSON.stringify(bindingRecords)), next_after: null } as never,
+        RUN,
+      ),
+      0,
+    );
+    merged = applyIdentityPage(
+      merged,
+      parseIdentityDocument(
+        { schema_version: 1, kind: "identity", run_id: RUN, revision: REVISION, after: 0, records: JSON.parse(JSON.stringify(identityRecords)), next_after: null } as never,
+        RUN,
+      ),
+      0,
+    );
+    const derived = deriveLifecycleHistory(merged as never, true) as never;
+    const comparison = deriveIterationComparison(derived, {
+      runId: RUN,
+      revision: REVISION,
+      a: { generation: 1, iteration: 1 },
+      b: { generation: 2, iteration: 1 },
+    }) as { a: { executions: readonly ProjectionEntry[] }; b: { executions: readonly ProjectionEntry[] } };
+    const probe = makeProbe({});
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    harness.element("lh-identity-load-more").click();
+    expect(await waitComplete(harness)).toBe(true);
+    selectPair(harness, "g1i1", "g2i1");
+    harness.element("lh-compare-apply").click();
+    await Bun.sleep(5);
+    const sideA = sideFor(harness, "Side A", "Generation 1", "iteration 1");
+    const sideB = sideFor(harness, "Side B", "Generation 2", "iteration 1");
+    expect(sideA).not.toBeNull();
+    expect(sideB).not.toBeNull();
+    // the DOM order equals the model projection order, and every model
+    // entry's task/decision/child fragments appear on exactly its line
+    const agreement = (side: CompareSide | null, entries: readonly ProjectionEntry[]): void => {
+      expect(executionIndexesInOrder(side)).toEqual(entries.map((entry) => entry.executionIndex));
+      for (const entry of entries) {
+        const line = side?.lines.find((candidate) => candidate.startsWith(`execution ${entry.executionIndex} `));
+        expect(line).toBeDefined();
+        if (entry.task !== null) {
+          expect(line?.includes(`task ${entry.task.taskId} r${entry.task.taskRevision}`)).toBe(true);
+        } else {
+          expect(line?.includes("task ")).toBe(false);
+        }
+        if (entry.decision !== null && entry.decision.outcome !== null) {
+          expect(line?.includes(`decision ${entry.decision.outcome}`)).toBe(true);
+        }
+        for (const childId of entry.childIds) {
+          expect(line?.includes(childId)).toBe(true);
+        }
+      }
+    };
+    agreement(sideA, comparison.a.executions);
+    agreement(sideB, comparison.b.executions);
   });
 });

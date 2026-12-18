@@ -1195,14 +1195,14 @@ export declare function deriveLifecycleHistory(
   state: UiLifecycleHistoryState,
   terminal: boolean,
 ): {
-  runId: string;
-  revision: number;
-  complete: boolean;
-  generations: unknown[];
-  unplacedExecutions: unknown[];
-  historical: unknown;
-  grants: unknown[];
-  error: { layer: string; reason: string } | null;
+  readonly runId: string;
+  readonly revision: number;
+  readonly complete: boolean;
+  readonly generations: readonly unknown[];
+  readonly unplacedExecutions: readonly unknown[];
+  readonly historical: unknown;
+  readonly grants: readonly unknown[];
+  readonly error: { readonly layer: string; readonly reason: string } | null;
 };
 
 export declare function createCompareSelectionOwner(): {
@@ -1229,7 +1229,40 @@ export declare function createCompareSelectionOwner(): {
   readonly agrees: (runId: string) => boolean;
 };
 
-export declare function deriveIterationComparison(derived: unknown, selection: unknown): unknown;
+export interface UiIterationComparisonExecution {
+  readonly executionIndex: number;
+  readonly executionType: string;
+  readonly stateId: string;
+  readonly task: { readonly taskId: string; readonly taskRevision: number } | null;
+  readonly decision: { readonly status: string | null; readonly outcome: string | null } | null;
+  readonly childIds: readonly string[];
+}
+
+export interface UiIterationComparisonSide {
+  readonly generationIndex: number;
+  readonly iterationIndex: number;
+  readonly generation: {
+    readonly index: number;
+    readonly templateId: string;
+    readonly planSha256: string;
+    readonly initialBudget: number;
+    readonly openedTransitionCount: number;
+  };
+  readonly closed: { readonly by: string; readonly waitIndex: number | null; readonly closedTransitionCount: number } | null;
+  readonly executions: readonly UiIterationComparisonExecution[];
+  readonly tasks: readonly { readonly taskId: string; readonly taskRevision: number }[];
+  readonly decisionOutcomes: readonly (string | null)[];
+  readonly grants: readonly { readonly additionalIterations: number }[];
+}
+
+export declare function deriveIterationComparison(
+  derived: unknown,
+  selection: unknown,
+): {
+  readonly a: UiIterationComparisonSide;
+  readonly b: UiIterationComparisonSide;
+  readonly samePlanRevision: boolean;
+};
 
 export interface UiLifecycleHistoryViewer {
   inspectApplied(model: { readonly kind: "run"; readonly runId: string; readonly revision: number }): void;

@@ -203,4 +203,35 @@ describe("S5 compare fixture (reducer-valid three-pair lifecycle)", () => {
     expect(lifecycleCompareNullResultCommands().length).toBeLessThan(lifecycleCompareCommands().length);
     expect(state.revision).toBe(112);
   });
+
+  test("C3-A producer side: every reserved decision variant projects its non-null outcome verbatim", () => {
+    // genuine reducer-valid states: the accepted null-result prefix
+    // extended by exactly one decision_evaluated of each reserved
+    // variant; the durable producer carries a NON-NULL outcome for each
+    // variant, and the identity projection transfers it verbatim
+    const variants: { name: string; result: Record<string, unknown> }[] = [
+      { name: "uncovered", result: { status: "uncovered", outcome: "uncovered", active_constraint_ids: [] } },
+      {
+        name: "inconsistent_facts",
+        result: { status: "inconsistent_facts", outcome: "inconsistent_facts", violated_relation_ids: [] },
+      },
+      { name: "invalid_facts", result: { status: "invalid_facts", outcome: "invalid_facts", reason: "not_mapping" } },
+    ];
+    for (const variant of variants) {
+      const variantState = apply([
+        ...lifecycleCompareNullResultCommands(),
+        { kind: "decision_evaluated", result: variant.result },
+      ] as never) as PipelineV2RunState;
+      const parsed = validatePipelineV2RunState(JSON.parse(JSON.stringify(variantState)) as never);
+      expect(parsed.status).toBe("active");
+      const records = buildPipelineV2IdentityRecords(parsed);
+      const projected = records.find(
+        (record) => record.record === "execution_decision" && (record as { index: number }).index === 13,
+      ) as { result: { status: string; outcome: string } | null };
+      expect(projected).toBeDefined();
+      expect(projected.result).not.toBeNull();
+      expect(projected.result!.status).toBe(variant.name);
+      expect(projected.result!.outcome).toBe(variant.name);
+    }
+  });
 });

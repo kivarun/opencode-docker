@@ -86,9 +86,9 @@ function fingerprintTree(root: string): string {
 interface ComparisonSide {
   readonly generationIndex: number;
   readonly iterationIndex: number;
-  readonly tasks: { taskId: string; taskRevision: number }[];
-  readonly decisionOutcomes: (string | null)[];
-  readonly grants: { additionalIterations: number }[];
+  readonly tasks: readonly { taskId: string; taskRevision: number }[];
+  readonly decisionOutcomes: readonly (string | null)[];
+  readonly grants: readonly { additionalIterations: number }[];
 }
 
 interface IterationComparison {

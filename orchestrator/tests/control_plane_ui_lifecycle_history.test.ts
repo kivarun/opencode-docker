@@ -292,7 +292,7 @@ describe("control-plane ui lifecycle history: the real endpoints through the UI 
     const derived = deriveLifecycleHistory(
       state,
       true,
-    ) as {
+    ) as unknown as {
       complete: boolean;
       error: { reason: string } | null;
       generations: { generation: { index: number; templateId: string; planSha256: string }; iterations: unknown[]; executions: { record: { executionRole: string; stateId: string; stageTask: unknown } }[] }[];

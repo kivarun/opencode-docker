@@ -11,6 +11,7 @@ import {
   type UiContractError,
 } from "../ui/app.js";
 import type { PipelineV2RunState } from "../src/pipeline_v2_state.ts";
+import { validatePipelineV2RunState } from "../src/pipeline_v2_state.ts";
 import { projectPipelineV2IdentityPage } from "../src/pipeline_v2_identity.ts";
 import { projectPipelineV2ExecutionBindings } from "../src/pipeline_v2_execution_bindings.ts";
 import { apply } from "./pipeline_v2_commit_history_fixture.ts";
@@ -151,8 +152,8 @@ describe("S5 comparison derivation owner (r2.1 §2/§4/§6.2)", () => {
       a: { generation: 1, iteration: 1 },
       b: { generation: 2, iteration: 1 },
     }) as {
-      a: { generationIndex: number; iterationIndex: number; tasks: { taskId: string; taskRevision: number }[]; decisionOutcomes: (string | null)[]; grants: { additionalIterations: number }[] };
-      b: { generationIndex: number; iterationIndex: number; tasks: { taskId: string; taskRevision: number }[]; decisionOutcomes: (string | null)[]; grants: { additionalIterations: number }[] };
+      a: { generationIndex: number; iterationIndex: number; tasks: readonly { taskId: string; taskRevision: number }[]; decisionOutcomes: readonly (string | null)[]; grants: readonly { additionalIterations: number }[] };
+      b: { generationIndex: number; iterationIndex: number; tasks: readonly { taskId: string; taskRevision: number }[]; decisionOutcomes: readonly (string | null)[]; grants: readonly { additionalIterations: number }[] };
       samePlanRevision: boolean;
     };
     expect(comparison.a.generationIndex).toBe(1);
@@ -265,8 +266,8 @@ describe("S5 comparison derivation owner (r2.1 §2/§4/§6.2)", () => {
       a: { generation: 1, iteration: 1 },
       b: { generation: 1, iteration: 2 },
     }) as {
-      a: { grants: { additionalIterations: number }[] };
-      b: { grants: { additionalIterations: number }[] };
+      a: { grants: readonly { additionalIterations: number }[] };
+      b: { grants: readonly { additionalIterations: number }[] };
     };
     expect(comparison.a.grants).toEqual([{ additionalIterations: 1 }]);
     expect(comparison.b.grants).toEqual([]);
@@ -278,8 +279,8 @@ describe("S5 comparison derivation owner (r2.1 §2/§4/§6.2)", () => {
       a: { generation: 1, iteration: 2 },
       b: { generation: 1, iteration: 1 },
     }) as {
-      a: { grants: { additionalIterations: number }[] };
-      b: { grants: { additionalIterations: number }[] };
+      a: { grants: readonly { additionalIterations: number }[] };
+      b: { grants: readonly { additionalIterations: number }[] };
     };
     expect(reversed.a.grants).toEqual([]);
     expect(reversed.b.grants).toEqual([{ additionalIterations: 1 }]);
@@ -299,13 +300,181 @@ describe("S5 comparison derivation owner (r2.1 §2/§4/§6.2)", () => {
       a: { generation: 1, iteration: 1 },
       b: { generation: 2, iteration: 1 },
     }) as {
-      a: { decisionOutcomes: (string | null)[] };
-      b: { decisionOutcomes: (string | null)[] };
+      a: { decisionOutcomes: readonly (string | null)[] };
+      b: { decisionOutcomes: readonly (string | null)[] };
     };
     // side B owns the in-flight decision execution 13: the absent durable
     // result contributes null — never a fabricated outcome, never an error
     expect(comparison.b.decisionOutcomes).toEqual([null]);
     // side A keeps its actual recorded outcome untouched
     expect(comparison.a.decisionOutcomes).toEqual(["changes_requested"]);
+  });
+});
+
+/**
+ * The corrective-round-1 model battery (reviewer C2/C3): the comparison
+ * derivation refuses an incomplete basis (C2) and owns the ordered
+ * per-side execution projection with the full decision-outcome mapping
+ * (C3). Every basis is built from the REAL reducer-valid fixture through
+ * the REAL projections and the shipped parse/merge chain — no hand-forged
+ * documents.
+ */
+describe("S5 corrective round 1: comparison completeness and the ordered projection (C2/C3)", () => {
+  /** One derivation basis whose streams are truncated to `identityCount`
+   * / `bindingsCount` records, served as a real continuation page
+   * (`next_after` non-null) so the merged state is honestly incomplete. */
+  function partialDerivedView(
+    target: PipelineV2RunState,
+    shape: { identityCount?: number; bindingsCount?: number },
+  ): Record<string, unknown> {
+    const fullIdentity = identityPageDocument(target);
+    const fullBindings = bindingsPageDocument(target);
+    const identityCount = shape.identityCount ?? (fullIdentity.records as unknown[]).length;
+    const bindingsCount = shape.bindingsCount ?? (fullBindings.records as unknown[]).length;
+    const identity = {
+      ...fullIdentity,
+      records: (fullIdentity.records as unknown[]).slice(0, identityCount),
+      next_after: identityCount < (fullIdentity.records as unknown[]).length ? identityCount : null,
+    };
+    const bindings = {
+      ...fullBindings,
+      records: (fullBindings.records as unknown[]).slice(0, bindingsCount),
+      next_after: bindingsCount < (fullBindings.records as unknown[]).length ? bindingsCount : null,
+    };
+    let merged = createLifecycleHistoryState(COMPARE_RUN_ID, target.revision);
+    merged = applyBindingsPage(merged, parseExecutionBindingsDocument(bindings as never, COMPARE_RUN_ID), 0);
+    merged = applyIdentityPage(merged, parseIdentityDocument(identity as never, COMPARE_RUN_ID), 0);
+    return deriveLifecycleHistory(merged, true) as never;
+  }
+
+  const selection = () => ({
+    runId: COMPARE_RUN_ID,
+    revision: REVISION,
+    a: { generation: 1, iteration: 1 },
+    b: { generation: 2, iteration: 1 },
+  });
+
+  test("C2-1. a partial bindings stream (the genuine missing final decision) refuses the comparison", () => {
+    // the real full bindings page truncated before the LAST binding
+    // record: execution 13 (the final decision) is genuinely missing and
+    // the served page carries a real continuation cursor
+    const full = bindingsPageDocument();
+    const count = (full.records as unknown[]).length;
+    const derived = partialDerivedView(state, { bindingsCount: count - 1 }) as {
+      complete: boolean;
+      error: { reason: string } | null;
+    };
+    expect(derived.complete).toBe(false);
+    expect(derived.error).toBeNull();
+    expect(contractReason(() => deriveIterationComparison(derived as never, selection()))).toBe("incomplete_history");
+  });
+
+  test("C2-2. a partial identity stream refuses the comparison", () => {
+    const full = identityPageDocument();
+    const count = (full.records as unknown[]).length;
+    const derived = partialDerivedView(state, { identityCount: count - 1 }) as {
+      complete: boolean;
+      error: { reason: string } | null;
+    };
+    expect(derived.complete).toBe(false);
+    expect(derived.error).toBeNull();
+    expect(contractReason(() => deriveIterationComparison(derived as never, selection()))).toBe("incomplete_history");
+  });
+
+  test("C2-3. the complete positive counterpart still derives both sides", () => {
+    const derived = partialDerivedView(state, {}) as { complete: boolean; error: { reason: string } | null };
+    expect(derived.complete).toBe(true);
+    expect(derived.error).toBeNull();
+    const comparison = deriveIterationComparison(derived as never, selection()) as {
+      a: { generationIndex: number };
+      b: { generationIndex: number };
+    };
+    expect(comparison.a.generationIndex).toBe(1);
+    expect(comparison.b.generationIndex).toBe(2);
+  });
+
+  test("C3-A. every durable non-selected decision outcome projects verbatim (never collapsed to null)", () => {
+    // genuine reducer-valid states: the accepted revision-107 null-result
+    // prefix extended by exactly one decision_evaluated of each reserved
+    // variant, loader-validated, projected through both real projections
+    const variants: { name: string; result: Record<string, unknown> }[] = [
+      { name: "uncovered", result: { status: "uncovered", outcome: "uncovered", active_constraint_ids: [] } },
+      {
+        name: "inconsistent_facts",
+        result: { status: "inconsistent_facts", outcome: "inconsistent_facts", violated_relation_ids: [] },
+      },
+      { name: "invalid_facts", result: { status: "invalid_facts", outcome: "invalid_facts", reason: "not_mapping" } },
+    ];
+    for (const variant of variants) {
+      const variantState = apply([
+        ...lifecycleCompareNullResultCommands(),
+        { kind: "decision_evaluated", result: variant.result },
+      ] as never) as PipelineV2RunState;
+      // loader validation of the serialized document (the exact bytes the
+      // endpoints serve)
+      const parsed = validatePipelineV2RunState(JSON.parse(JSON.stringify(variantState)) as never);
+      expect(parsed.revision).toBe(variantState.revision);
+      const derived = derivedViewOf(parsed) as { complete: boolean; error: { reason: string } | null };
+      expect(derived.complete).toBe(true);
+      expect(derived.error).toBeNull();
+      const comparison = deriveIterationComparison(derived as never, {
+        runId: COMPARE_RUN_ID,
+        revision: variantState.revision,
+        a: { generation: 1, iteration: 1 },
+        b: { generation: 2, iteration: 1 },
+      }) as { b: { decisionOutcomes: readonly (string | null)[] } };
+      expect(comparison.b.decisionOutcomes).toEqual([variant.name]);
+    }
+  });
+
+  test("C3-B. each side carries the ordered ascending execution projection with per-execution data", () => {
+    const derived = derivedView() as never;
+    const comparison = deriveIterationComparison(derived, selection()) as {
+      a: {
+        generationIndex: number;
+        iterationIndex: number;
+        executions: readonly {
+          readonly executionIndex: number;
+          readonly executionType: string;
+          readonly stateId: string;
+          readonly task: { readonly taskId: string; readonly taskRevision: number } | null;
+          readonly decision: { readonly status: string | null; readonly outcome: string | null } | null;
+          readonly childIds: readonly string[];
+        }[];
+      };
+      b: { executions: readonly { readonly executionIndex: number; readonly executionType: string; readonly stateId: string; readonly task: { readonly taskId: string; readonly taskRevision: number } | null; readonly decision: { readonly status: string | null; readonly outcome: string | null } | null; readonly childIds: readonly string[] }[] };
+    };
+    // ascending execution_index order, owned by the model — the DOM
+    // adapter must render this projection, never re-derive membership
+    expect(comparison.a.executions.map((entry) => entry.executionIndex)).toEqual([2, 3, 4, 5]);
+    expect(comparison.b.executions.map((entry) => entry.executionIndex)).toEqual([11, 12, 13]);
+    // the per-execution data: task identity, decision result, child ids
+    const exec2 = comparison.a.executions[0]!;
+    expect(exec2.executionType).toBe("agent");
+    expect(exec2.stateId).toBe("implement");
+    expect(exec2.task).toEqual({ taskId: "task-1", taskRevision: 1 });
+    expect(exec2.decision).toBeNull();
+    const exec4 = comparison.a.executions[2]!;
+    expect(exec4.executionType).toBe("decision");
+    expect(exec4.task).toBeNull();
+    expect(exec4.decision).toEqual({ status: "selected", outcome: "changes_requested" });
+    expect(exec4.childIds).toEqual(["HC1"]);
+    const exec13 = comparison.b.executions[2]!;
+    expect(exec13.decision).toEqual({ status: "selected", outcome: "accepted" });
+    expect(exec13.childIds).toEqual([]);
+  });
+
+  test("C3-B. the comparison stays deep-frozen including the execution projection", () => {
+    const derived = derivedView() as never;
+    const comparison = deriveIterationComparison(derived, selection()) as Record<string, unknown>;
+    expect(Object.isFrozen(comparison)).toBe(true);
+    for (const key of ["a", "b"]) {
+      const side = comparison[key] as Record<string, unknown>;
+      expect(Object.isFrozen(side)).toBe(true);
+      expect(Object.isFrozen(side.executions)).toBe(true);
+      for (const entry of side.executions as unknown[]) {
+        expect(Object.isFrozen(entry)).toBe(true);
+      }
+    }
   });
 });
