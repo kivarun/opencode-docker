@@ -18,6 +18,12 @@ import { projectPipelineV2ExecutionBindings } from "../src/pipeline_v2_execution
 import { apply } from "./pipeline_v2_commit_history_fixture.ts";
 import {
   COMPARE_RUN_ID,
+  PLAN_R1_SHA,
+  PLAN_R2_SHA,
+  TASK1_R1_BODY,
+  TASK1_R1_SHA,
+  TASK1_R2_BODY,
+  TASK1_R2_SHA,
   lifecycleCompareCommands,
   lifecycleCompareNullResultCommands,
 } from "./pipeline_v2_commit_history_compare_fixture.ts";
@@ -438,12 +444,12 @@ describe("S5 corrective round 1: comparison completeness and the ordered project
           readonly executionIndex: number;
           readonly executionType: string;
           readonly stateId: string;
-          readonly task: { readonly taskId: string; readonly taskRevision: number } | null;
+          readonly task: { readonly taskId: string; readonly taskRevision: number; readonly taskManifestSha256: string; readonly bodySha256: string } | null;
           readonly decision: { readonly status: string | null; readonly outcome: string | null } | null;
           readonly childIds: readonly string[];
         }[];
       };
-      b: { executions: readonly { readonly executionIndex: number; readonly executionType: string; readonly stateId: string; readonly task: { readonly taskId: string; readonly taskRevision: number } | null; readonly decision: { readonly status: string | null; readonly outcome: string | null } | null; readonly childIds: readonly string[] }[] };
+      b: { executions: readonly { readonly executionIndex: number; readonly executionType: string; readonly stateId: string; readonly task: { readonly taskId: string; readonly taskRevision: number; readonly taskManifestSha256: string; readonly bodySha256: string } | null; readonly decision: { readonly status: string | null; readonly outcome: string | null } | null; readonly childIds: readonly string[] }[] };
     };
     // ascending execution_index order, owned by the model — the DOM
     // adapter must render this projection, never re-derive membership
@@ -453,7 +459,7 @@ describe("S5 corrective round 1: comparison completeness and the ordered project
     const exec2 = comparison.a.executions[0]!;
     expect(exec2.executionType).toBe("agent");
     expect(exec2.stateId).toBe("implement");
-    expect(exec2.task).toEqual({ taskId: "task-1", taskRevision: 1 });
+    expect(exec2.task).toEqual({ taskId: "task-1", taskRevision: 1, taskManifestSha256: TASK1_R1_SHA, bodySha256: TASK1_R1_BODY });
     expect(exec2.decision).toBeNull();
     const exec4 = comparison.a.executions[2]!;
     expect(exec4.executionType).toBe("decision");
@@ -565,5 +571,144 @@ describe("ui compare model: corrective round 2 — the render-path retirement ow
     merged = applyBindingsPage(merged, parseExecutionBindingsDocument(bindingsPageDocument() as never, COMPARE_RUN_ID), 0);
     merged = applyIdentityPage(merged, parseIdentityDocument(identityPageDocument() as never, COMPARE_RUN_ID), 0);
     expect(compareRenderRetirement(merged as never, derived as never)).toEqual({ kind: "none", retire: false });
+  });
+});
+
+describe("S5 task-digest corrective (r2 §3.2): the consumed task digests in the model projection", () => {
+  interface TaskProjection {
+    readonly taskId: string;
+    readonly taskRevision: number;
+    readonly taskManifestSha256: string;
+    readonly bodySha256: string;
+  }
+  interface ExecutionProjection {
+    readonly executionIndex: number;
+    readonly stateId: string;
+    readonly task: TaskProjection | null;
+  }
+  interface SideProjection {
+    readonly generationIndex: number;
+    readonly iterationIndex: number;
+    readonly generation: { readonly planSha256: string };
+    readonly tasks: readonly { readonly taskId: string; readonly taskRevision: number }[];
+    readonly executions: readonly ExecutionProjection[];
+  }
+  interface ComparisonProjection {
+    readonly a: SideProjection;
+    readonly b: SideProjection;
+    readonly samePlanRevision: boolean;
+  }
+
+  const compareOf = (derived: Record<string, unknown>, a: { generation: number; iteration: number }, b: { generation: number; iteration: number }): ComparisonProjection =>
+    deriveIterationComparison(derived as never, { runId: COMPARE_RUN_ID, revision: REVISION, a, b }) as unknown as ComparisonProjection;
+
+  const executionOf = (side: SideProjection, executionIndex: number): ExecutionProjection => {
+    const found = side.executions.find((entry) => entry.executionIndex === executionIndex);
+    expect(found).toBeDefined();
+    return found as ExecutionProjection;
+  };
+
+  test("T1 (red-first): the frozen per-execution task projection preserves both stage-task digest fields", () => {
+    const comparison = compareOf(derivedView(), { generation: 1, iteration: 1 }, { generation: 2, iteration: 1 });
+    const exec2 = executionOf(comparison.a, 2);
+    expect(exec2.task).toEqual({
+      taskId: "task-1",
+      taskRevision: 1,
+      taskManifestSha256: TASK1_R1_SHA,
+      bodySha256: TASK1_R1_BODY,
+    });
+    expect(Object.isFrozen(exec2.task as object)).toBe(true);
+    const exec11 = executionOf(comparison.b, 11);
+    expect(exec11.task).toEqual({
+      taskId: "task-1",
+      taskRevision: 2,
+      taskManifestSha256: TASK1_R2_SHA,
+      bodySha256: TASK1_R2_BODY,
+    });
+    expect(Object.isFrozen(exec11.task as object)).toBe(true);
+    // non-consuming executions keep the exact null task projection
+    expect(executionOf(comparison.a, 4).task).toBeNull();
+    expect(executionOf(comparison.a, 5).task).toBeNull();
+    expect(executionOf(comparison.b, 13).task).toBeNull();
+  });
+
+  test("T2: two consumers within one iteration each carry the full binding; the side-level tasks dedup list stays unchanged", () => {
+    // the unmodified fixture has one consumer per iteration; this variant
+    // makes the review ladder of every iteration a second consumer of the
+    // same task revision (implement + review in iteration 1 and 2; implement
+    // + review in generation 2 iteration 1)
+    const twoConsumerState = apply(lifecycleCompareCommands({ reviewCarriesTask: true }));
+    const comparison = compareOf(derivedViewOf(twoConsumerState), { generation: 1, iteration: 1 }, { generation: 2, iteration: 1 });
+    const implement2 = executionOf(comparison.a, 2);
+    const review3 = executionOf(comparison.a, 3);
+    expect(implement2.stateId).toBe("implement");
+    expect(review3.stateId).toBe("review");
+    expect(implement2.task).toEqual({
+      taskId: "task-1",
+      taskRevision: 1,
+      taskManifestSha256: TASK1_R1_SHA,
+      bodySha256: TASK1_R1_BODY,
+    });
+    expect(review3.task).toEqual(implement2.task);
+    expect(review3.task).not.toBe(implement2.task);
+    // the side-level dedup list still collapses repeated consumption to one entry
+    expect(comparison.a.tasks).toEqual([{ taskId: "task-1", taskRevision: 1 }]);
+    const implement11 = executionOf(comparison.b, 11);
+    const review12 = executionOf(comparison.b, 12);
+    expect(implement11.task).toEqual({
+      taskId: "task-1",
+      taskRevision: 2,
+      taskManifestSha256: TASK1_R2_SHA,
+      bodySha256: TASK1_R2_BODY,
+    });
+    expect(review12.task).toEqual(implement11.task);
+    expect(comparison.b.tasks).toEqual([{ taskId: "task-1", taskRevision: 2 }]);
+  });
+
+  test("T3: opposite-side digest exclusions hold for genuinely distinct digests (S-B) while S-A legitimately shares its task digests", () => {
+    const crossGeneration = compareOf(derivedView(), { generation: 1, iteration: 1 }, { generation: 2, iteration: 1 });
+    for (const entry of crossGeneration.a.executions) {
+      if (entry.task === null) continue;
+      expect(entry.task.taskManifestSha256).toBe(TASK1_R1_SHA);
+      expect(entry.task.bodySha256).toBe(TASK1_R1_BODY);
+      expect(entry.task.taskManifestSha256).not.toBe(TASK1_R2_SHA);
+      expect(entry.task.bodySha256).not.toBe(TASK1_R2_BODY);
+    }
+    for (const entry of crossGeneration.b.executions) {
+      if (entry.task === null) continue;
+      expect(entry.task.taskManifestSha256).toBe(TASK1_R2_SHA);
+      expect(entry.task.bodySha256).toBe(TASK1_R2_BODY);
+      expect(entry.task.taskManifestSha256).not.toBe(TASK1_R1_SHA);
+      expect(entry.task.bodySha256).not.toBe(TASK1_R1_BODY);
+    }
+    // S-A compares two iterations of one generation: both consume task-1 r1
+    // and legitimately share both digests on both sides
+    const sameGeneration = compareOf(derivedView(), { generation: 1, iteration: 1 }, { generation: 1, iteration: 2 });
+    expect(executionOf(sameGeneration.a, 2).task).toEqual(executionOf(sameGeneration.b, 6).task);
+    expect(executionOf(sameGeneration.a, 2).task?.bodySha256).toBe(TASK1_R1_BODY);
+  });
+
+  test("T4: manifest, body and plan digests are distinct and transferred independently", () => {
+    // the fixture's three digest classes are pairwise distinct by construction
+    expect(new Set([TASK1_R1_SHA, TASK1_R1_BODY, PLAN_R1_SHA, TASK1_R2_SHA, TASK1_R2_BODY, PLAN_R2_SHA]).size).toBe(6);
+    const comparison = compareOf(derivedView(), { generation: 1, iteration: 1 }, { generation: 2, iteration: 1 });
+    const taskA = executionOf(comparison.a, 2).task as TaskProjection;
+    const taskB = executionOf(comparison.b, 11).task as TaskProjection;
+    // no cross-assignment between the manifest and body fields
+    expect(taskA.taskManifestSha256).toBe(TASK1_R1_SHA);
+    expect(taskA.bodySha256).toBe(TASK1_R1_BODY);
+    expect(taskB.taskManifestSha256).toBe(TASK1_R2_SHA);
+    expect(taskB.bodySha256).toBe(TASK1_R2_BODY);
+    // the plan digests come from the generation, never from the task binding
+    expect(comparison.a.generation.planSha256).toBe(PLAN_R1_SHA);
+    expect(comparison.b.generation.planSha256).toBe(PLAN_R2_SHA);
+    expect(taskA.taskManifestSha256).not.toBe(comparison.a.generation.planSha256);
+    expect(taskA.bodySha256).not.toBe(comparison.a.generation.planSha256);
+    expect(taskB.taskManifestSha256).not.toBe(comparison.b.generation.planSha256);
+    expect(taskB.bodySha256).not.toBe(comparison.b.generation.planSha256);
+    // the plan-revision discriminator keys on the plan digest only
+    const sameGeneration = compareOf(derivedView(), { generation: 1, iteration: 1 }, { generation: 1, iteration: 2 });
+    expect(sameGeneration.samePlanRevision).toBe(true);
+    expect(comparison.samePlanRevision).toBe(false);
   });
 });

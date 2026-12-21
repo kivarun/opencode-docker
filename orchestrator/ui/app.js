@@ -7025,8 +7025,9 @@ export function deriveIterationComparison(derived, selection) {
     // the ordered per-side execution projection (corrective C3-B): the
     // model owns the side's execution membership in ascending
     // execution_index order with the frozen per-execution data (task
-    // identity, decision result, child ids) — the DOM adapter renders
-    // this projection and never re-derives the membership
+    // identity and both consumed task digests, decision result, child
+    // ids) — the DOM adapter renders this projection and never
+    // re-derives the membership
     const executions = card.executions
       .filter((view) => view.binding !== null && view.binding.iterationIndex === pair["iteration"])
       .sort((left, right) => left.record.index - right.record.index)
@@ -7038,7 +7039,12 @@ export function deriveIterationComparison(derived, selection) {
           stateId: view.record.stateId,
           task:
             stageTask !== undefined && stageTask !== null
-              ? Object.freeze({ taskId: stageTask.taskId, taskRevision: stageTask.taskRevision })
+              ? Object.freeze({
+                  taskId: stageTask.taskId,
+                  taskRevision: stageTask.taskRevision,
+                  taskManifestSha256: stageTask.taskManifestSha256,
+                  bodySha256: stageTask.bodySha256,
+                })
               : null,
           decision: view.record.record === "execution_decision" ? Object.freeze(decisionProjection(view.record.result)) : null,
           childIds: Object.freeze([
@@ -12286,6 +12292,10 @@ function renderAppliedComparison(container, comparison) {
     box.appendChild(closure);
     for (const entry of side.executions) {
       kvLine(box, "execution", compareExecutionValue(entry));
+      if (entry.task !== null) {
+        kvLine(box, "task manifest", digestShorthand(entry.task.taskManifestSha256));
+        kvLine(box, "task body", digestShorthand(entry.task.bodySha256));
+      }
     }
     for (const grant of side.grants) {
       const waitIndex = side.closed !== null && side.closed.waitIndex != null ? ` (wait ${side.closed.waitIndex})` : "";

@@ -6,7 +6,7 @@ import type { PipelineV2RunState } from "../src/pipeline_v2_state.ts";
 import { projectPipelineV2IdentityPage } from "../src/pipeline_v2_identity.ts";
 import { projectPipelineV2ExecutionBindings } from "../src/pipeline_v2_execution_bindings.ts";
 import { apply } from "./pipeline_v2_commit_history_fixture.ts";
-import { COMPARE_RUN_ID, lifecycleCompareCommands, lifecycleCompareNullResultCommands } from "./pipeline_v2_commit_history_compare_fixture.ts";
+import { COMPARE_RUN_ID, PLAN_R1_SHA, PLAN_R2_SHA, TASK1_R1_BODY, TASK1_R1_SHA, TASK1_R2_BODY, TASK1_R2_SHA, lifecycleCompareCommands, lifecycleCompareNullResultCommands } from "./pipeline_v2_commit_history_compare_fixture.ts";
 import { createExecutionBindingsTransport, createIdentityTransport, createLifecycleHistoryViewer, applyBindingsPage, applyIdentityPage, createLifecycleHistoryState, deriveIterationComparison, deriveLifecycleHistory, parseExecutionBindingsDocument, parseIdentityDocument } from "../ui/app.js";
 
 /**
@@ -1919,5 +1919,144 @@ describe("ui compare wiring: corrective round 2 (D2 render-path consumption)", (
     // the unconditional stream-failure retirement (I3) stays exactly as
     // accepted — it is outside the two owner-guarded publication branches
     expect(slice).toContain("retireCompareSelection();\n    renderComparePlaceholder();");
+  });
+});
+
+describe("ui compare wiring: S5 task-digest corrective (r2 §3.2)", () => {
+  const SHORT = (digest: string): string => digest.slice(0, 16);
+  const digestLinesOf = (side: CompareSide | null): string[] =>
+    side === null ? [] : side.lines.filter((line) => line.startsWith("task manifest ") || line.startsWith("task body "));
+  const indexOfLine = (side: CompareSide | null, prefix: string): number =>
+    side === null ? -1 : side.lines.findIndex((line) => line.startsWith(prefix));
+
+  const renderPair = async (probe: Probe, pairA: string, pairB: string) => {
+    const harness = await harnessOf(probe);
+    harness.clickRunInspect(0);
+    await Bun.sleep(5);
+    harness.element("lh-identity-load-more").click();
+    expect(await waitComplete(harness)).toBe(true);
+    selectPair(harness, pairA, pairB);
+    harness.element("lh-compare-apply").click();
+    await Bun.sleep(5);
+    return harness;
+  };
+
+  test("W1 (red-first): each task-bearing execution renders the two 16-hex digest lines immediately after its execution line", async () => {
+    const probe = makeProbe({});
+    const harness = await renderPair(probe, "g1i1", "g2i1");
+    const sideA = sideFor(harness, "Side A", "Generation 1", "iteration 1");
+    const sideB = sideFor(harness, "Side B", "Generation 2", "iteration 1");
+    expect(sideA).not.toBeNull();
+    expect(sideB).not.toBeNull();
+    for (const [side, executionPrefix, manifest, body] of [
+      [sideA, "execution 2", TASK1_R1_SHA, TASK1_R1_BODY],
+      [sideB, "execution 11", TASK1_R2_SHA, TASK1_R2_BODY],
+    ] as const) {
+      const at = indexOfLine(side, executionPrefix);
+      expect(at).toBeGreaterThanOrEqual(0);
+      expect(side!.lines[at + 1]).toBe(`task manifest ${SHORT(manifest)}`);
+      expect(side!.lines[at + 2]).toBe(`task body ${SHORT(body)}`);
+    }
+  });
+
+  test("W2: two consumers within one iteration render one digest pair per consuming execution in execution order", async () => {
+    const twoConsumerState = apply(lifecycleCompareCommands({ reviewCarriesTask: true }));
+    const probe = makeProbe({
+      inspect: { revision: twoConsumerState.revision },
+      records: {
+        identity: projectPipelineV2IdentityPage(twoConsumerState, { after: 0, limit: 200, revision: twoConsumerState.revision }).records as unknown[],
+        bindings: projectPipelineV2ExecutionBindings(twoConsumerState, { after: 0, limit: 200 }).records as unknown[],
+        revision: twoConsumerState.revision,
+      },
+    });
+    const harness = await renderPair(probe, "g1i1", "g1i2");
+    const sideA = sideFor(harness, "Side A", "Generation 1", "iteration 1");
+    const sideB = sideFor(harness, "Side B", "Generation 1", "iteration 2");
+    expect(sideA).not.toBeNull();
+    expect(sideB).not.toBeNull();
+    // side A: executions 2 (implement) and 3 (review) both consume task-1 r1
+    expect(executionIndexesOf(sideA)).toEqual([2, 3, 4, 5]);
+    expect(executionIndexesOf(sideB)).toEqual([6, 7, 8, 9]);
+    expect(digestLinesOf(sideA)).toEqual([
+      `task manifest ${SHORT(TASK1_R1_SHA)}`,
+      `task body ${SHORT(TASK1_R1_BODY)}`,
+      `task manifest ${SHORT(TASK1_R1_SHA)}`,
+      `task body ${SHORT(TASK1_R1_BODY)}`,
+    ]);
+    expect(digestLinesOf(sideB)).toEqual([
+      `task manifest ${SHORT(TASK1_R1_SHA)}`,
+      `task body ${SHORT(TASK1_R1_BODY)}`,
+      `task manifest ${SHORT(TASK1_R1_SHA)}`,
+      `task body ${SHORT(TASK1_R1_BODY)}`,
+    ]);
+    // each pair immediately follows its own consuming execution line
+    for (const side of [sideA, sideB] as const) {
+      const prefixes = side === sideA ? ["execution 2", "execution 3"] : ["execution 6", "execution 7"];
+      for (const prefix of prefixes) {
+        const at = indexOfLine(side, prefix);
+        expect(at).toBeGreaterThanOrEqual(0);
+        expect(side!.lines[at + 1]).toMatch(/^task manifest /);
+        expect(side!.lines[at + 2]).toMatch(/^task body /);
+      }
+    }
+  });
+
+  test("W3: opposite-side digest exclusions are scoped to genuinely distinct digests", async () => {
+    // S-B: distinct task digests across generations — each side carries only its own
+    const crossHarness = await renderPair(makeProbe({}), "g1i1", "g2i1");
+    const crossA = sideFor(crossHarness, "Side A", "Generation 1", "iteration 1");
+    const crossB = sideFor(crossHarness, "Side B", "Generation 2", "iteration 1");
+    expect(sideHas(crossA, "task manifest", SHORT(TASK1_R1_SHA))).toBe(true);
+    expect(sideHas(crossA, "task body", SHORT(TASK1_R1_BODY))).toBe(true);
+    expect(sideLacks(crossA, SHORT(TASK1_R2_SHA))).toBe(true);
+    expect(sideLacks(crossA, SHORT(TASK1_R2_BODY))).toBe(true);
+    expect(sideHas(crossB, "task manifest", SHORT(TASK1_R2_SHA))).toBe(true);
+    expect(sideHas(crossB, "task body", SHORT(TASK1_R2_BODY))).toBe(true);
+    expect(sideLacks(crossB, SHORT(TASK1_R1_SHA))).toBe(true);
+    expect(sideLacks(crossB, SHORT(TASK1_R1_BODY))).toBe(true);
+    // S-A: two iterations of one generation legitimately share task-1 r1
+    const sameHarness = await renderPair(makeProbe({}), "g1i1", "g1i2");
+    const sameA = sideFor(sameHarness, "Side A", "Generation 1", "iteration 1");
+    const sameB = sideFor(sameHarness, "Side B", "Generation 1", "iteration 2");
+    expect(sideHas(sameA, "task manifest", SHORT(TASK1_R1_SHA))).toBe(true);
+    expect(sideHas(sameB, "task manifest", SHORT(TASK1_R1_SHA))).toBe(true);
+    expect(sideHas(sameA, "task body", SHORT(TASK1_R1_BODY))).toBe(true);
+    expect(sideHas(sameB, "task body", SHORT(TASK1_R1_BODY))).toBe(true);
+  });
+
+  test("W4: non-task executions render no digest lines", async () => {
+    const harness = await renderPair(makeProbe({}), "g1i1", "g2i1");
+    const sideA = sideFor(harness, "Side A", "Generation 1", "iteration 1");
+    const sideB = sideFor(harness, "Side B", "Generation 2", "iteration 1");
+    // side A has exactly one task-bearing execution (execution 2); the
+    // decision (4) and the unbound-shaped relay (5) render no digest lines
+    expect(digestLinesOf(sideA)).toHaveLength(2);
+    expect(digestLinesOf(sideB)).toHaveLength(2);
+    for (const [side, prefix] of [
+      [sideA, "execution 4"],
+      [sideA, "execution 5"],
+      [sideA, "execution 3"],
+      [sideB, "execution 13"],
+      [sideB, "execution 12"],
+    ] as const) {
+      const at = indexOfLine(side, prefix);
+      expect(at).toBeGreaterThanOrEqual(0);
+      expect(String(side!.lines[at + 1]).startsWith("task manifest ")).toBe(false);
+      expect(String(side!.lines[at + 1]).startsWith("task body ")).toBe(false);
+    }
+  });
+
+  test("W5: distinct manifest, body and plan shorthands are visible and mutually distinct in the applied DOM", async () => {
+    const harness = await renderPair(makeProbe({}), "g1i1", "g2i1");
+    const sideA = sideFor(harness, "Side A", "Generation 1", "iteration 1");
+    const sideB = sideFor(harness, "Side B", "Generation 2", "iteration 1");
+    expect(sideHas(sideA, "generation plan", SHORT(PLAN_R1_SHA))).toBe(true);
+    expect(sideHas(sideB, "generation plan", SHORT(PLAN_R2_SHA))).toBe(true);
+    expect(sideHas(sideA, "task manifest", SHORT(TASK1_R1_SHA))).toBe(true);
+    expect(sideHas(sideA, "task body", SHORT(TASK1_R1_BODY))).toBe(true);
+    expect(sideHas(sideB, "task manifest", SHORT(TASK1_R2_SHA))).toBe(true);
+    expect(sideHas(sideB, "task body", SHORT(TASK1_R2_BODY))).toBe(true);
+    const shorthands = [PLAN_R1_SHA, TASK1_R1_SHA, TASK1_R1_BODY, PLAN_R2_SHA, TASK1_R2_SHA, TASK1_R2_BODY].map(SHORT);
+    expect(new Set(shorthands).size).toBe(6);
   });
 });

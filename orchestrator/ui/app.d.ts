@@ -1233,7 +1233,12 @@ export interface UiIterationComparisonExecution {
   readonly executionIndex: number;
   readonly executionType: string;
   readonly stateId: string;
-  readonly task: { readonly taskId: string; readonly taskRevision: number } | null;
+  readonly task: {
+    readonly taskId: string;
+    readonly taskRevision: number;
+    readonly taskManifestSha256: string;
+    readonly bodySha256: string;
+  } | null;
   readonly decision: { readonly status: string | null; readonly outcome: string | null } | null;
   readonly childIds: readonly string[];
 }

@@ -139,7 +139,9 @@ function decisionExecution(
  * the shared global counter across agent and decision executions, and the
  * transition indexes are sequential from 1.
  */
-export function lifecycleCompareCommands(): PipelineV2RunCommand[] {
+export function lifecycleCompareCommands(options: { reviewCarriesTask?: boolean } = {}): PipelineV2RunCommand[] {
+  const reviewTaskIt1 = options.reviewCarriesTask === true ? TASK_R1 : null;
+  const reviewTaskGen2 = options.reviewCarriesTask === true ? TASK_R2 : null;
   return [
     { kind: "create_run", runId: COMPARE_RUN_ID, pipeline: COMPARE_IDENTITY, inputs: [], projectProvenance: V2_PROJECT_PROVENANCE_BINDING, profileEpoch: V2_PROFILE_EPOCH_BINDING },
     // execution 1: the initial planning execution (unbound)
@@ -153,7 +155,7 @@ export function lifecycleCompareCommands(): PipelineV2RunCommand[] {
     ...stageAgentLadder("implement", TASK_R1, "cp-s2", "cp-u2", 1),
     transition("implement", "review", 2, 2),
     // execution 3: review, iteration 1
-    ...stageAgentLadder("review", null, "cp-s3", "cp-u3", 1),
+    ...stageAgentLadder("review", reviewTaskIt1, "cp-s3", "cp-u3", 1),
     transition("review", "review_gate", 3, 3),
     // execution 4: the review_gate decision (stage role, iteration 1) -> changes_requested,
     // carrying one active-constraint child id (the D4 child-id cover)
@@ -172,7 +174,7 @@ export function lifecycleCompareCommands(): PipelineV2RunCommand[] {
     ...stageAgentLadder("implement", TASK_R1, "cp-s5", "cp-u5", 2),
     transition("implement", "review", 6, 6),
     // execution 7: review, iteration 2
-    ...stageAgentLadder("review", null, "cp-s6", "cp-u6", 2),
+    ...stageAgentLadder("review", reviewTaskIt1, "cp-s6", "cp-u6", 2),
     transition("review", "review_gate", 7, 7),
     // execution 8: the review_gate decision (stage role, iteration 2) -> changes_requested
     ...decisionExecution(DECISION_INPUT_IT2, "changes_requested", "changes_requested", "request_changes", 8, 8, 2),
@@ -196,7 +198,7 @@ export function lifecycleCompareCommands(): PipelineV2RunCommand[] {
     ...stageAgentLadder("implement", TASK_R2, "cp-s8", "cp-u8", 1),
     transition("implement", "review", 11, 11),
     // execution 12: review, generation 2 iteration 1
-    ...stageAgentLadder("review", null, "cp-s9", "cp-u9", 1),
+    ...stageAgentLadder("review", reviewTaskGen2, "cp-s9", "cp-u9", 1),
     transition("review", "review_gate", 12, 12),
     // execution 13: the review_gate decision (stage role, generation 2) -> accepted
     {
