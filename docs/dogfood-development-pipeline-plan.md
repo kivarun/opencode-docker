@@ -95,7 +95,7 @@ General task scheduling and arbitrary stage DAG execution are later work.
 | 3 | Hard read-only reviewer | Complete (9863be3 + a37fe9f + 1fb634c; CI 42621186802; live UAT 2026-11-09) |
 | 4 | Separate development pipeline bundle | Complete (3c7caa1; CI 42831456815 — build evidence; bundle contract proven by the permanent suite, no live UAT required) |
 | 5 | Real dogfood UAT with revision and Apply | Incomplete with attempts |
-| 6 | UI model and implementation based on UAT evidence | In progress — IA accepted; prerequisites P-3 (afe57ca; CI 43466470183), P-1 (abf95e5; CI 43903686912) and P-2 (9b08980 + corrective 00422ee; CI 44103077865 / 44113220025) landed and Complete; UI slices S1–S3 Complete (see their records below) and S4 Complete (7f79b43 → 451e63b → 47adeb50; CI 45370189214 / 45376514804 / 45397965027); the S5 prerequisite S5-P0 is landed and Complete (d0a9e4c + b0d1abe; CI 45603562120 / 45638353441 — see its record below); UI slice S5 is landed at f4f4918 (CI 45665448794) pending its completion record; UI slice S6 — the read-only plan-and-tasks slice — is landed and Complete (9760b14 → 03bf57b → f107e02; CI 45874583269 / 45970265843 / 45986117926 — see its record below); UI slice S7 — the read-only review slice — is landed and Complete (67a2567 → 11521ab; CI 47835439096 / 48034861386 — see its record below); UI slice S8 — the Apply capability card — is landed and Complete (54db267 → d5c2c63 → 1c8cd6d; CI 48091223238 / 48300239082 / 48324047710 — see its record below) |
+| 6 | UI model and implementation based on UAT evidence | In progress — IA accepted; prerequisites P-3 (afe57ca; CI 43466470183), P-1 (abf95e5; CI 43903686912) and P-2 (9b08980 + corrective 00422ee; CI 44103077865 / 44113220025) landed and Complete; UI slices S1–S3 Complete (see their records below) and S4 Complete (7f79b43 → 451e63b → 47adeb50; CI 45370189214 / 45376514804 / 45397965027); the S5 prerequisite S5-P0 is landed and Complete (d0a9e4c + b0d1abe; CI 45603562120 / 45638353441 — see its record below); UI slice S5 is Complete (f4f4918 → f619248 → 702a17c → acd6008 → 73c2a21 → de7f8ae → 0e8d2f2; CI 45665448794 / 50106504416 / 50275082142 / 50297512292 / 50309559536 / 50763108051 / 50786671010 — see its record below); UI slice S6 — the read-only plan-and-tasks slice — is landed and Complete (9760b14 → 03bf57b → f107e02; CI 45874583269 / 45970265843 / 45986117926 — see its record below); UI slice S7 — the read-only review slice — is landed and Complete (67a2567 → 11521ab; CI 47835439096 / 48034861386 — see its record below); UI slice S8 — the Apply capability card — is landed and Complete (54db267 → d5c2c63 → 1c8cd6d; CI 48091223238 / 48300239082 / 48324047710 — see its record below); S1–S8 are Complete, while Increment 6 remains In progress and the overall Browser UAT is not declared passed (targeted IA §8.3 / F4 re-verification accepted after r3.1 evidence corrections) |
 
 Drift-control record (2026-11-12): the plan contains no formal Complete-gate
 for an increment's successor. Per explicit operator decision, Increment 6 is
@@ -529,20 +529,18 @@ Contract essentials:
   Host/Origin authority `127.0.0.1:<port>`, foreign Host/Origin failing
   closed before route parsing.
 
-The first four UI slices S1, S2, S3 and S4 have been built and are
-**Complete** (see the S1–S4 records below). The bounded prerequisites
-**P-3 (durable-identity projection)**, **P-1 (task/plan revision artifact
-content)** and **P-2 (accepted reviewer-output content)** are landed and
-**Complete** (see below); the remaining UI implementation (S5–S8) remains
-not started. The S5 prerequisite
-**S5-P0 (the execution→generation/iteration binding and the
-`execution-bindings` projection)** is likewise landed and **Complete**
-(see its record below); UI slice S5 itself is landed at `f4f4918`
-(CI 45665448794 — the identity + execution-bindings pinned streams,
-waiting-anchor section, placement, compare and historical battery) and
-awaited its first accepted review together with S6, whose completion
-record below records the accepted chain from that base. UI slices S7–S8
-remain not started.
+The bounded prerequisites **P-3 (durable-identity projection)**, **P-1
+(task/plan revision artifact content)**, **P-2 (accepted reviewer-output
+content)** and **S5-P0 (the execution→generation/iteration binding and the
+`execution-bindings` projection)** are landed and **Complete** (see their
+records below). All UI slices **S1–S8 are Complete**: S1–S4 (records
+below), S5 (the completion record below records the original `f4f4918`
+landing, the accepted comparison corrective chain through `0e8d2f2` and
+the targeted IA §8.3 / F4 re-verification), S6, S7 and S8 (records above).
+The targeted Browser UAT re-verification of IA §8.3 / F4 is accepted
+(PASS / RESOLVED) after the accepted r3.1 evidence corrections; this does
+not declare the overall Browser UAT passed, and Increment 6 remains
+**In progress**.
 
 ### S6 Complete: read-only plan-and-tasks slice (2026-11-27)
 
@@ -1287,6 +1285,123 @@ closed the last defect.
 - Not started (unchanged scope): UI slice S5 and the remaining S5–S8,
   live Browser UAT, Finding A, and the smoke-harness fix. The accepted
   S5-P0 contract is not reopened by this record.
+
+### S5 Complete: lifecycle-history iteration comparison (2026-12-21)
+
+The S5 UI slice — the read-only lifecycle-history section plus the
+accepted iteration-comparison contract (selection owner, per-iteration
+derivation, role-coherent placement and render/selection wiring) — is
+**Complete**. The historical original landing is preserved below, followed
+by the accepted corrective chain, verification, live UAT failure and
+re-verification, and the accepted r3.1 evidence corrections. S1–S8 are
+Complete; Increment 6 remains **In progress**, and this record does not
+declare the overall Browser UAT passed.
+
+**Original landing (2026-11-25).** `f4f4918de07bbdd33cacf64fd116a1fa9fa284f3`
+("ui: add the S5 lifecycle-history section (identity +
+execution-bindings pinned streams, placement, compare, historical)"),
+parent `1185cae`; `images` CI run `45665448794` at the exact SHA —
+success. The delivery report recorded the read-only lifecycle-history
+section as the first S5 slice (identity + execution-bindings pinned
+streams, per-iteration placement, waiting-anchor section, compare and
+historical battery; one HTTP query whitelist line for the bindings
+continuation), red-before overlay 4 red / 2 green (6 pass / 0 fail on the
+landing), focused suites green, and an A/B gate of 4554 pass / 131 fail /
+4685 tests versus base 4554 pass / 130 fail / 4640 tests with the
+disclosed one-off `control_plane UI project apply … a6` flake. That
+landing did not yet contain the accepted iteration-comparison contract;
+the live UAT failure below is what established the need for the corrective
+chain.
+
+**Accepted corrective chain through `0e8d2f2`.** Each listed `images` push
+run was success at the exact SHA; test-only commits left production bytes
+unchanged.
+
+| Commit | CI (`images`) | Scope and accepted verification |
+| --- | --- | --- |
+| `f619248ff10fcf9d315394aa7aab985400531cba` | `50106504416` | Iteration-comparison contract implementation (compare selection owner, `deriveIterationComparison`, stream-merge authority, role-coherent binding placement, selection/render wiring; reviewer GO after C–F). Gate: 4807 pass / 130 fail / 4937 tests; normalized failure-name set byte-identical to pristine `7175d481` baseline SHA `50049ce527ba101b7f33a3768b33caec2aa53d6fb84fa9a11a7c9335d818a54a`; +79 passing over baseline; focused suites and `tsc` clean. |
+| `702a17c6fb9f061777d9d321296a471a8c0b3acc` | `50275082142` | Corrective round 1 (C1–C4): coherent draft lifetime/retirement, incomplete-basis refusal with P9 presentation gate, model-owned ordered per-side execution projection with full decision-outcome mapping, unified draft feedback. Gate: 4825 pass / 130 fail / 4955 tests, same failure-name set SHA; red-before 14 intended reds + 3 green-before guards disclosed. |
+| `acd60083d6a2fbeae0a58897ac34d910073cb11b` | `50297512292` | Corrective round 2 (D1–D4): viewer-instance retirement isolation via instance-owned callback, pure `compareRenderRetirement` owner consumed by both publication branches, c24/c26 coverage repair, corrected red-before provenance. Ten focused suites 211/211; full gate 4831 pass / 130 fail / 4961 tests, same failure-name set SHA. |
+| `73c2a219eea8163855638218fa25d62e39b03817` | `50309559536` | Corrective round 2.1 (test-only): c24 fresh-consumption proof and exact P9 R2-C shape. Ten focused suites 211/211; `tsc`/`git diff --check` clean; full gate not rerun per authorization (accepted `acd6008` full-suite evidence stands); production byte-identical. |
+| `de7f8ae81fd000ba76f745c255029c57f49ab707` | `50763108051` | Task-digest corrective: frozen per-execution task projection carries `taskManifestSha256` and `bodySha256` from the authoritative `stage_task` binding; both 16-hex digest lines render after each task-bearing execution. Red-first 9 fail / 68 pass across the three compare files; ten focused suites 220/220; full gate 4840 pass / 130 fail / 4970 tests, normalized failure-name set identical (SHA `50049ce5…`); `tsc` clean. |
+| `0e8d2f21795c86ed5fcf36fd35d20be73eb47cc1` | `50786671010` | D1 test-only: W3 reuses one compare harness for both pairs (explicit second S-A Apply), fixing the afterEach FIFO shim-restoration leak; W3 42/42, ten focused suites 220/220, `tsc`/`git diff --check` clean; full gate not rerun (test-only; retained full log 4840 pass / 130 fail / 4970 tests, failure-set SHA `50049ce5…`); production bytes identical to `de7f8ae`. D1 evidence bundle SHA `c2147a6b658a1c0714068c8928435174319042ce7d1ca364d01484bbafae6416`. |
+
+**Live UAT failure and successful re-verification.** The initial live
+Browser UAT report (corrective cycle r2.2) claimed IA §8.3 PASS and F4
+RESOLVED, but the evidence-only live corrective rounds withdrew that
+claim: the live comparison showed generation-only selectors, each side
+labelled by its last iteration and no reviewer outcomes — IA §8.3
+**FAIL** / F4 **OPEN**. The S5 corrective chain above was then delivered.
+The bounded live re-verification
+(`increment-6-browser-uat-reverify-r3-report.md`, original preserved)
+ran against the preserved CORE run `uat-inc6-ui-1` at revision 112 using
+the pinned image from `de7f8ae`
+(`sha256:0fa59598dd5fd1b3163070e1981f70913285f5db5a42308e86ba73de8eeae4bb`)
+with the repository clean at `0e8d2f2`, a read-only helper session
+(deleted afterwards), and no new run, Project Apply, CORE cleanup, plan
+edit or grace period. It recorded **25 checks, 0 failures**, IA §8.3
+**PASS** / F4 **RESOLVED**, zero-write before==after run-tree
+fingerprints (`META_SHA 80bf55b07d200085c34cb84142c9cb3236daa8df0d9ef7e2873d6bf9a0c0c1ba`,
+`FILES_SHA 74cf98a5247737ed5d78d81b2185e9d6c67ddaa7b203c3ef61cd73a5f80e70df`,
+`state.json 57ee78265806dd8abaf35da7431645591d36a65d81e120656872507cead65c8b`,
+`registry.json b3054e0092e2d66fceb895845dbdc89f18b5fa5e92d6dec81360ef62271dfe51`),
+and read-only CLI cross-checks byte-identical to the preflight baselines.
+The re-verification was accepted after the evidence-only corrective r3.1
+below; no live rerun was performed for r3.1.
+
+**Accepted r3.1 evidence corrections.** Versioned deliverables:
+`increment-6-browser-uat-reverify-r3.1-report.md` (SHA-256
+`92197d3fc0e8768dd9406ce3387940df12428f75e1129e381c27782101aba7c2`) and
+`increment-6-browser-uat-reverify-r3.1-evidence.tar.gz` (SHA-256
+`f0b43a41cdee0b1ab33035b484f234b3aa90160522388c5324fbe64dfaba6560`,
+manifest verified); original r3 report/bundle remain byte-unchanged
+(`445ba90bb9452ea104f6933acc9563bdcfc720f5c277837de8ce7f02dd7b6552` /
+`3eacd306b877a17a4642dee8609a4d16aaca55210462bf698ba8d4c146957047`).
+The corrections include both protocol deviations and the E2/E3
+corrections:
+
+- **Protocol deviation 1 — NetLog HTTP/2 accounting:** the r3 ledger
+  mislabelled the two `HTTP_TRANSACTION_SEND_REQUEST` events per request
+  as `sends=2` and counted only `HTTP_TRANSACTION_SEND_REQUEST_BODY`,
+  missing HTTP/2 DATA uploads. Corrected: **21 BEGIN + 21 END** markers;
+  upload bodies are **2 `HTTP2_SESSION_SEND_DATA` frames**, 1 and 1016
+  bytes (total 1017), cross-checked against
+  `UPLOAD_DATA_STREAM_INIT.total_size`; HTTP/2 GET headers are
+  `fin:true` with no DATA. Corrected counts: **15 application GETs, 0
+  application POSTs** (14×200 + 1×404 `/favicon.ico`); external Chromium
+  background **4 GET + 2 POST** (3×200 + 3×403). External query values
+  are redacted as `?<redacted>` in all r3.1 derivatives; the raw NetLog
+  is not copied into the r3.1 bundle.
+- **Protocol deviation 2 — strict session-wide zero-POST scope:** the
+  earlier strict zero-POST presentation is withdrawn session-wide. The
+  NetLog contains **2 session-wide POSTs**, both external Chromium
+  background requests (`accounts.google.com/ListAccounts` 1 byte;
+  `optimizationguide-pa.googleapis.com/v1:GetModels` 1016 bytes). Zero
+  POST holds only for **application requests to `127.0.0.1:4711`** (15
+  GET, 0 POST, 0 upload bytes).
+- **E2 — chronology withdrawal:** the r3 heading/claim "Served-asset
+  verification (before testing)" is withdrawn. Retained served-asset
+  headers carry `Date: Mon, 21 Dec 2026 12:39:18 GMT`, after the browser
+  session's NetLog window `12:36:38.308Z–12:36:49.775Z` (`GET /ui/app.js`
+  HTTP 200 at `12:36:41.205Z`); no pre-test served-asset capture is
+  retained (bundle mtimes are staging-normalized to `12:41`, and the
+  local `served-assets/sha256.txt` mtime is not preserved in the bundle).
+  Substantiated instead: the post-session served assets are byte-identical
+  to the repository (`app.js` SHA-256 `a08930e145e18c34cf749948dbbf826373d105fa8bf012f82861c8664ab2fa0c`)
+  and the in-session `GET /ui/app.js` returned HTTP 200.
+- **E3 — selector-reset attribution:** corrected to **Apply consumes the
+  drafts; the same-revision Inspect refresh preserves the applied sides**.
+  The `lh-compare-apply` handler clears `lhCompareDraft.a`/`.b` and
+  re-renders at `orchestrator/ui/app.js:13571–13574` ("the drafts are
+  consumed by the explicit Apply"); the driver clicked Apply only for
+  S-A/S-B/S-C, so `13-preservation-state.json` reflects consumed drafts,
+  not a refresh reset. Before/after refresh DOM is identical (945 chars)
+  with applied S-C sides intact and no re-Apply.
+
+The targeted re-verification is accepted (IA §8.3 PASS / F4 RESOLVED)
+and S5 is Complete. The overall Browser UAT is **not** declared passed
+(other live UAT gaps such as §8.8 recovery remained unexercised), and
+Increment 6 remains **In progress**.
 
 ## Deferred work
 
