@@ -2014,10 +2014,15 @@ describe("ui compare wiring: S5 task-digest corrective (r2 §3.2)", () => {
     expect(sideHas(crossB, "task body", SHORT(TASK1_R2_BODY))).toBe(true);
     expect(sideLacks(crossB, SHORT(TASK1_R1_SHA))).toBe(true);
     expect(sideLacks(crossB, SHORT(TASK1_R1_BODY))).toBe(true);
-    // S-A: two iterations of one generation legitimately share task-1 r1
-    const sameHarness = await renderPair(makeProbe({}), "g1i1", "g1i2");
-    const sameA = sideFor(sameHarness, "Side A", "Generation 1", "iteration 1");
-    const sameB = sideFor(sameHarness, "Side B", "Generation 1", "iteration 2");
+    // S-A: two iterations of one generation legitimately share task-1 r1 —
+    // reuse the SAME harness and explicitly Apply again (a second overlapping
+    // harness would be disposed in FIFO order after this one and leak its
+    // shims into the test globals)
+    selectPair(crossHarness, "g1i1", "g1i2");
+    crossHarness.element("lh-compare-apply").click();
+    await Bun.sleep(5);
+    const sameA = sideFor(crossHarness, "Side A", "Generation 1", "iteration 1");
+    const sameB = sideFor(crossHarness, "Side B", "Generation 1", "iteration 2");
     expect(sideHas(sameA, "task manifest", SHORT(TASK1_R1_SHA))).toBe(true);
     expect(sideHas(sameB, "task manifest", SHORT(TASK1_R1_SHA))).toBe(true);
     expect(sideHas(sameA, "task body", SHORT(TASK1_R1_BODY))).toBe(true);
