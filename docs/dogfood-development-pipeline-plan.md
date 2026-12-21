@@ -536,7 +536,7 @@ content)** and **S5-P0 (the execution→generation/iteration binding and the
 records below). All UI slices **S1–S8 are Complete**: S1–S4 (records
 below), S5 (the completion record below records the original `f4f4918`
 landing, the accepted comparison corrective chain through `0e8d2f2` and
-the targeted IA §8.3 / F4 re-verification), S6, S7 and S8 (records above).
+the targeted IA §8.3 / F4 re-verification), S6, S7 and S8 (records below).
 The targeted Browser UAT re-verification of IA §8.3 / F4 is accepted
 (PASS / RESOLVED) after the accepted r3.1 evidence corrections; this does
 not declare the overall Browser UAT passed, and Increment 6 remains
@@ -1307,8 +1307,11 @@ streams, per-iteration placement, waiting-anchor section, compare and
 historical battery; one HTTP query whitelist line for the bindings
 continuation), red-before overlay 4 red / 2 green (6 pass / 0 fail on the
 landing), focused suites green, and an A/B gate of 4554 pass / 131 fail /
-4685 tests versus base 4554 pass / 130 fail / 4640 tests with the
-disclosed one-off `control_plane UI project apply … a6` flake. That
+4685 tests (including the disclosed one-off
+`control_plane UI project apply … a6` flake) versus base `1185cae`
+4510 pass / 130 fail / 4640 tests; the delivery report's base pass count
+of 4554 was arithmetic-incorrect and is corrected here from the original
+base log. That
 landing did not yet contain the accepted iteration-comparison contract;
 the live UAT failure below is what established the need for the corrective
 chain.
@@ -1320,11 +1323,11 @@ unchanged.
 | Commit | CI (`images`) | Scope and accepted verification |
 | --- | --- | --- |
 | `f619248ff10fcf9d315394aa7aab985400531cba` | `50106504416` | Iteration-comparison contract implementation (compare selection owner, `deriveIterationComparison`, stream-merge authority, role-coherent binding placement, selection/render wiring; reviewer GO after C–F). Gate: 4807 pass / 130 fail / 4937 tests; normalized failure-name set byte-identical to pristine `7175d481` baseline SHA `50049ce527ba101b7f33a3768b33caec2aa53d6fb84fa9a11a7c9335d818a54a`; +79 passing over baseline; focused suites and `tsc` clean. |
-| `702a17c6fb9f061777d9d321296a471a8c0b3acc` | `50275082142` | Corrective round 1 (C1–C4): coherent draft lifetime/retirement, incomplete-basis refusal with P9 presentation gate, model-owned ordered per-side execution projection with full decision-outcome mapping, unified draft feedback. Gate: 4825 pass / 130 fail / 4955 tests, same failure-name set SHA; red-before 14 intended reds + 3 green-before guards disclosed. |
+| `702a17c6fb9f061777d9d321296a471a8c0b3acc` | `50275082142` | Corrective round 1 (C1–C4): coherent draft lifetime/retirement, incomplete-basis refusal with P9 presentation gate, model-owned ordered per-side execution projection with full decision-outcome mapping, unified draft feedback. Gate: 4825 pass / 130 fail / 4955 tests, same failure-name set SHA. Red-before provenance corrected in round 2 (§D3): the 14 recorded runner failures were real, but the earlier "14 intended reds + 3 green-before guards" classification is withdrawn — c26 failed in setup/observation, original c22 failed on the stale wait, and c24's green-before classification is withdrawn; 18 tests were added (the earlier 17 omitted the C2-3 complete-positive counterpart). Separately, the retrospective replay of the committed 702a17c test overlay against f619248 production recorded 15 pass / 5 fail model, 7 pass / 0 fail fixture and 27 pass / 8 fail wiring (13 failures: model C2-1/C2-2/C3-A/C3-B/C3-B-freeze; wiring c21/c22/c23/c27–c31) — retrospective evidence, not the original red-before logs. |
 | `acd60083d6a2fbeae0a58897ac34d910073cb11b` | `50297512292` | Corrective round 2 (D1–D4): viewer-instance retirement isolation via instance-owned callback, pure `compareRenderRetirement` owner consumed by both publication branches, c24/c26 coverage repair, corrected red-before provenance. Ten focused suites 211/211; full gate 4831 pass / 130 fail / 4961 tests, same failure-name set SHA. |
 | `73c2a219eea8163855638218fa25d62e39b03817` | `50309559536` | Corrective round 2.1 (test-only): c24 fresh-consumption proof and exact P9 R2-C shape. Ten focused suites 211/211; `tsc`/`git diff --check` clean; full gate not rerun per authorization (accepted `acd6008` full-suite evidence stands); production byte-identical. |
 | `de7f8ae81fd000ba76f745c255029c57f49ab707` | `50763108051` | Task-digest corrective: frozen per-execution task projection carries `taskManifestSha256` and `bodySha256` from the authoritative `stage_task` binding; both 16-hex digest lines render after each task-bearing execution. Red-first 9 fail / 68 pass across the three compare files; ten focused suites 220/220; full gate 4840 pass / 130 fail / 4970 tests, normalized failure-name set identical (SHA `50049ce5…`); `tsc` clean. |
-| `0e8d2f21795c86ed5fcf36fd35d20be73eb47cc1` | `50786671010` | D1 test-only: W3 reuses one compare harness for both pairs (explicit second S-A Apply), fixing the afterEach FIFO shim-restoration leak; W3 42/42, ten focused suites 220/220, `tsc`/`git diff --check` clean; full gate not rerun (test-only; retained full log 4840 pass / 130 fail / 4970 tests, failure-set SHA `50049ce5…`); production bytes identical to `de7f8ae`. D1 evidence bundle SHA `c2147a6b658a1c0714068c8928435174319042ce7d1ca364d01484bbafae6416`. |
+| `0e8d2f21795c86ed5fcf36fd35d20be73eb47cc1` | `50786671010` | D1 test-only: W3 reuses one compare harness for both pairs (explicit second S-A Apply), fixing the afterEach FIFO shim-restoration leak; wiring suite 42/42, ten focused suites 220/220, `tsc`/`git diff --check` clean; full gate not rerun (test-only; retained full log 4840 pass / 130 fail / 4970 tests, failure-set SHA `50049ce5…`); production bytes identical to `de7f8ae`. D1 evidence bundle SHA `c2147a6b658a1c0714068c8928435174319042ce7d1ca364d01484bbafae6416`. |
 
 **Live UAT failure and successful re-verification.** The initial live
 Browser UAT report (corrective cycle r2.2) claimed IA §8.3 PASS and F4
@@ -1357,38 +1360,45 @@ below; no live rerun was performed for r3.1.
 manifest verified); original r3 report/bundle remain byte-unchanged
 (`445ba90bb9452ea104f6933acc9563bdcfc720f5c277837de8ce7f02dd7b6552` /
 `3eacd306b877a17a4642dee8609a4d16aaca55210462bf698ba8d4c146957047`).
-The corrections include both protocol deviations and the E2/E3
-corrections:
+The corrections include two actual protocol deviations, one
+evidence-method correction and the E3 selector-reset attribution:
 
-- **Protocol deviation 1 — NetLog HTTP/2 accounting:** the r3 ledger
-  mislabelled the two `HTTP_TRANSACTION_SEND_REQUEST` events per request
-  as `sends=2` and counted only `HTTP_TRANSACTION_SEND_REQUEST_BODY`,
-  missing HTTP/2 DATA uploads. Corrected: **21 BEGIN + 21 END** markers;
-  upload bodies are **2 `HTTP2_SESSION_SEND_DATA` frames**, 1 and 1016
-  bytes (total 1017), cross-checked against
+- **Protocol deviation 1 — strict session-wide zero-POST violated:** the
+  earlier strict zero-POST presentation is withdrawn session-wide. The
+  NetLog contains **2 session-wide POSTs**, both external Chromium
+  background requests (`accounts.google.com/ListAccounts` 1 byte;
+  `optimizationguide-pa.googleapis.com/v1:GetModels` 1016 bytes). Zero
+  POST holds only for **application requests to `127.0.0.1:4711`** (15
+  GET, 0 application POSTs, 0 upload bytes).
+- **Protocol deviation 2 / E2 — pre-test served-asset verification not
+  demonstrated:** the r3 heading/claim "Served-asset verification (before
+  testing)" and the pre-test timing claim are withdrawn because the
+  retained evidence cannot demonstrate that the served-asset hash
+  verification occurred before the browser session. Retained served-asset
+  headers carry `Date: Mon, 21 Dec 2026 12:39:18 GMT`, after the browser
+  session; no pre-test served-asset capture is retained (bundle mtimes
+  are staging-normalized to `12:41`, and the local
+  `served-assets/sha256.txt` mtime is not preserved in the bundle). The
+  request-start interval ends at `12:36:49.775Z` (the final application
+  request, a second same-revision inspect), while the actual final NetLog
+  event is at `12:36:56.100Z`. Post-session byte identity stands: the
+  served assets are byte-identical to the repository (`app.js` SHA-256
+  `a08930e145e18c34cf749948dbbf826373d105fa8bf012f82861c8664ab2fa0c`)
+  and the in-session `GET /ui/app.js` returned HTTP 200 at
+  `12:36:41.205Z`.
+- **Evidence-method correction — NetLog HTTP/2 accounting:** the r3
+  ledger mislabelled the two `HTTP_TRANSACTION_SEND_REQUEST` events per
+  request as `sends=2` and counted only
+  `HTTP_TRANSACTION_SEND_REQUEST_BODY`, missing HTTP/2 DATA uploads.
+  Corrected: **21 BEGIN + 21 END** markers (one BEGIN and one END per
+  request); upload bodies are **2 `HTTP2_SESSION_SEND_DATA` frames**, 1
+  and 1016 bytes (total 1017), cross-checked against
   `UPLOAD_DATA_STREAM_INIT.total_size`; HTTP/2 GET headers are
   `fin:true` with no DATA. Corrected counts: **15 application GETs, 0
   application POSTs** (14×200 + 1×404 `/favicon.ico`); external Chromium
   background **4 GET + 2 POST** (3×200 + 3×403). External query values
   are redacted as `?<redacted>` in all r3.1 derivatives; the raw NetLog
   is not copied into the r3.1 bundle.
-- **Protocol deviation 2 — strict session-wide zero-POST scope:** the
-  earlier strict zero-POST presentation is withdrawn session-wide. The
-  NetLog contains **2 session-wide POSTs**, both external Chromium
-  background requests (`accounts.google.com/ListAccounts` 1 byte;
-  `optimizationguide-pa.googleapis.com/v1:GetModels` 1016 bytes). Zero
-  POST holds only for **application requests to `127.0.0.1:4711`** (15
-  GET, 0 POST, 0 upload bytes).
-- **E2 — chronology withdrawal:** the r3 heading/claim "Served-asset
-  verification (before testing)" is withdrawn. Retained served-asset
-  headers carry `Date: Mon, 21 Dec 2026 12:39:18 GMT`, after the browser
-  session's NetLog window `12:36:38.308Z–12:36:49.775Z` (`GET /ui/app.js`
-  HTTP 200 at `12:36:41.205Z`); no pre-test served-asset capture is
-  retained (bundle mtimes are staging-normalized to `12:41`, and the
-  local `served-assets/sha256.txt` mtime is not preserved in the bundle).
-  Substantiated instead: the post-session served assets are byte-identical
-  to the repository (`app.js` SHA-256 `a08930e145e18c34cf749948dbbf826373d105fa8bf012f82861c8664ab2fa0c`)
-  and the in-session `GET /ui/app.js` returned HTTP 200.
 - **E3 — selector-reset attribution:** corrected to **Apply consumes the
   drafts; the same-revision Inspect refresh preserves the applied sides**.
   The `lh-compare-apply` handler clears `lhCompareDraft.a`/`.b` and
