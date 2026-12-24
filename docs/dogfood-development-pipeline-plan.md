@@ -95,7 +95,7 @@ General task scheduling and arbitrary stage DAG execution are later work.
 | 3 | Hard read-only reviewer | Complete (9863be3 + a37fe9f + 1fb634c; CI 42621186802; live UAT 2026-11-09) |
 | 4 | Separate development pipeline bundle | Complete (3c7caa1; CI 42831456815 — build evidence; bundle contract proven by the permanent suite, no live UAT required) |
 | 5 | Real dogfood UAT with revision and Apply | Incomplete with attempts |
-| 6 | UI model and implementation based on UAT evidence | In progress — IA accepted; prerequisites P-3 (afe57ca; CI 43466470183), P-1 (abf95e5; CI 43903686912) and P-2 (9b08980 + corrective 00422ee; CI 44103077865 / 44113220025) landed and Complete; UI slices S1–S3 Complete (see their records below) and S4 Complete (7f79b43 → 451e63b → 47adeb50; CI 45370189214 / 45376514804 / 45397965027); the S5 prerequisite S5-P0 is landed and Complete (d0a9e4c + b0d1abe; CI 45603562120 / 45638353441 — see its record below); UI slice S5 is Complete (f4f4918 → f619248 → 702a17c → acd6008 → 73c2a21 → de7f8ae → 0e8d2f2; CI 45665448794 / 50106504416 / 50275082142 / 50297512292 / 50309559536 / 50763108051 / 50786671010 — see its record below); UI slice S6 — the read-only plan-and-tasks slice — is landed and Complete (9760b14 → 03bf57b → f107e02; CI 45874583269 / 45970265843 / 45986117926 — see its record below); UI slice S7 — the read-only review slice — is landed and Complete (67a2567 → 11521ab; CI 47835439096 / 48034861386 — see its record below); UI slice S8 — the Apply capability card — is landed and Complete (54db267 → d5c2c63 → 1c8cd6d; CI 48091223238 / 48300239082 / 48324047710 — see its record below); S1–S8 are Complete; the overall Browser UAT is ACCEPTED WITH DOCUMENTED LIMITATIONS (see the Browser UAT acceptance record below; accepted matrix r2.8), while Increment 6 remains In progress pending separate disposition |
+| 6 | UI model and implementation based on UAT evidence | Complete — IA accepted; prerequisites P-3 (afe57ca; CI 43466470183), P-1 (abf95e5; CI 43903686912) and P-2 (9b08980 + corrective 00422ee; CI 44103077865 / 44113220025) landed and Complete; UI slices S1–S3 Complete (see their records below) and S4 Complete (7f79b43 → 451e63b → 47adeb50; CI 45370189214 / 45376514804 / 45397965027); the S5 prerequisite S5-P0 is landed and Complete (d0a9e4c + b0d1abe; CI 45603562120 / 45638353441 — see its record below); UI slice S5 is Complete (f4f4918 → f619248 → 702a17c → acd6008 → 73c2a21 → de7f8ae → 0e8d2f2; CI 45665448794 / 50106504416 / 50275082142 / 50297512292 / 50309559536 / 50763108051 / 50786671010 — see its record below); UI slice S6 — the read-only plan-and-tasks slice — is landed and Complete (9760b14 → 03bf57b → f107e02; CI 45874583269 / 45970265843 / 45986117926 — see its record below); UI slice S7 — the read-only review slice — is landed and Complete (67a2567 → 11521ab; CI 47835439096 / 48034861386 — see its record below); UI slice S8 — the Apply capability card — is landed and Complete (54db267 → d5c2c63 → 1c8cd6d; CI 48091223238 / 48300239082 / 48324047710 — see its record below); S1–S8 are Complete; the overall Browser UAT is ACCEPTED WITH DOCUMENTED LIMITATIONS (see the Browser UAT acceptance record and Increment 6 completion record below; accepted matrix r2.8); Increment 5 remains Incomplete with attempts; Finding A and open decisions 1–2 remain unresolved and separately governed |
 
 Drift-control record (2026-11-12): the plan contains no formal Complete-gate
 for an increment's successor. Per explicit operator decision, Increment 6 is
@@ -539,9 +539,9 @@ landing, the accepted comparison corrective chain through `0e8d2f2` and
 the targeted IA §8.3 / F4 re-verification), S6, S7 and S8 (records below).
 The targeted Browser UAT re-verification of IA §8.3 / F4 is accepted
 (PASS / RESOLVED) after the accepted r3.1 evidence corrections. The
-overall Browser UAT acceptance is recorded separately below; S1–S8 remain
-Complete and Increment 6 remains **In progress** pending separate
-disposition.
+overall Browser UAT acceptance is recorded separately below, and
+Increment 6 is **Complete** under the existing drift-control rules;
+S1–S8 remain Complete.
 
 ### Browser UAT acceptance (2026-12-24)
 
@@ -571,8 +571,9 @@ remain preserved.
 Protocol exceptions and historical limitations are carried explicitly:
 the original r6 §7 exact POST-trace deviation (Branch-S) is accepted as a
 documented exception while the historical gate failure is preserved; the
-accepted CORE ledger is 14 POST starts / 15 body transmissions, A `3/0`,
-B2 `2/1`, B1 failed separate `2/0`; confirmation evidence is
+six original NetLogs total 14 POST starts / 15 body transmissions, of
+which CORE accounts for 8/9; A `3/0`, B2 `2/1`, B1 failed separate
+`2/0`; confirmation evidence is
 recorded-sequence only; original CORE Apply lost-response/Retry was not
 exercised; Scenario A live storage-order is unproven; B2 D1/D2/D3,
 CORE G-2/pre-Apply and F3 rev 74/83 historical gaps remain documented.
@@ -592,10 +593,82 @@ failed mutating POST reason, the task-panel pending placeholder and
 `style.css:216–220,241–251`); none is a blanket implementation
 prerequisite.
 
-S1–S8 remain Complete. Increment 6 remains **In progress** pending
-separate disposition; this record does not declare Increment 6 complete,
-does not create a grace-period entry rule or grace-period blocker
-finding, and does not edit production/tests or clean up fixtures.
+At the time of this acceptance record, Increment 6 remained **In
+progress** pending separate disposition; it did not create a grace-period
+entry rule or grace-period blocker finding, and it did not edit
+production/tests or clean up fixtures. The Increment 6 completion record
+follows below.
+
+### Increment 6 Complete: UI model and implementation based on UAT evidence (2026-12-24)
+
+Increment 6 is **Complete** under the existing drift-control rules
+(2026-11-12). This marks the increment Complete after the accepted
+Browser UAT and does not change the separate status of Increment 5:
+Increment 5 remains **Incomplete with attempts**. Finding A and open
+decisions 1–2 remain unresolved and separately governed; no grace-period
+entry is started and no next-increment implementation is included.
+
+**Delivery and verification.** Prerequisites P-3 (`afe57ca`), P-1
+(`abf95e5`), P-2 (`9b08980` + `00422ee`) and S5-P0 (`d0a9e4c` + `b0d1abe`)
+landed and are Complete; UI slices S1–S8 are Complete (detailed records
+below): S4 `7f79b43 → 451e63b → 47adeb50` (CI 45370189214 / 45376514804 /
+45397965027); S5 `f4f4918 → f619248 → 702a17c → acd6008 → 73c2a21 →
+de7f8ae → 0e8d2f2` (CI 45665448794 / 50106504416 / 50275082142 /
+50297512292 / 50309559536 / 50763108051 / 50786671010; accepted S5
+re-verification r3/r3.1); S6 `9760b14 → 03bf57b → f107e02` (CI
+45874583269 / 45970265843 / 45986117926); S7 `67a2567 → 11521ab` (CI
+47835439096 / 48034861386); S8 `54db267 → d5c2c63 → 1c8cd6d` (CI
+48091223238 / 48300239082 / 48324047710). The Browser UAT acceptance
+record was committed at `0fda9d6f9ed416a11627764398cc8903014b7ee3` with
+CI `images` run `51573206042` success at that exact SHA. This completion
+record is a docs-only commit; its CI is verified at its exact pushed SHA.
+
+**Accepted Browser UAT and evidence.** Matrix r2.8
+(`increment-6-browser-uat-consolidated-acceptance-matrix-r2.8.md`, SHA-256
+`a3172d46af4fddfb66d1a6bb59ba1d18fab03dfa19390229cfbc1d761e8e23ec`) records
+the accepted overall verdict **ACCEPTED WITH DOCUMENTED LIMITATIONS**:
+all eight IA dispositions accepted and mandatory F2–F5 live group
+satisfied. Key evidence references are preserved: final close-out
+evidence package r2
+(`increment-6-browser-uat-final-closeout-evidence-r2.tar.gz`, SHA-256
+`ff9c828b771c615cefb371f6060a8b7fda5007284ac3a0441ea6451e7f2834c2`),
+cleanup reconciliation r2
+(`increment-6-browser-uat-backend-recovery-cleanup-scope-reconciliation-r2.md`,
+SHA-256 `34aa42e7dd196d401374fc085757223805f65de9d2bc0b05075878c6b9523d15`)
+and derived cleanup JSON r2
+(`increment-6-browser-uat-backend-recovery-cleanup-accounting-reconciled-r2.json`,
+SHA-256 `3f3f677d615a49d35458ea60e272577df2029ece744dffb4dd22091f837fae1f`),
+the original backend execution report
+(`increment-6-browser-uat-backend-recovery-admissible-fs-r1.md`, SHA-256
+`ccd5ad9d8c6281d24aae71239bed72e051220dcd49a65bd2ee0442315a54b266`)
+and its original evidence archive, and the accepted matrix/earlier
+reports (F3 r2, IA §8.6/F9 r2, disposition r2, preflight r6 and
+historical UAT corrective records).
+
+**Limitations, exceptions and findings carried forward.** The original
+r6 §7 exact POST-trace deviation is explicitly accepted as a documented
+exception while the historical gate failure is preserved; the six
+original NetLogs total 14 POST starts / 15 body transmissions, of which
+CORE accounts for 8/9; A `3/0`, B2 `2/1`, B1 failed separate `2/0`.
+Accepted limitations include: recorded-sequence confirmation only;
+original CORE Apply lost-response/Retry unexercised; Scenario A live
+storage-order unproven; B2 D1/D2/D3; CORE G-2/pre-Apply and F3 rev
+74/83 historical gaps; cleanup scope with no direct preserved-tree mount
+recorded and no preserved-tree writes recorded, parent
+`/opt/docker-helper-uat → /uat-rw` mount reported, preserved descendant
+visibility unverified and post-run preserved-tree byte identity
+unverified. Backend I+E/H execution (20/20 pass) proves backend recovery
+convergence; **live browser `recovery_required → Continue → applied`
+convergence was not observed and is not claimed**. Fixture-only
+boundaries remain: generic Respond positive coverage, browser Continue
+UI coverage, forced digest-mismatch render, double-click gate, isolated
+stale recovery and F11's structural limit. Outstanding product findings
+remain recorded/record-only: F13, `unexpected_kind`, failed mutating POST
+reason, task-panel pending placeholder and **DARK-1** dark-theme
+readability defect (`~1.08:1` / `~1.92:1`; `style.css:216–220,241–251`);
+none is a blanket implementation prerequisite. S1–S8 remain Complete;
+Increment 5 remains Incomplete with attempts; Finding A and open decisions
+1–2 remain unresolved and separately governed.
 
 ### S6 Complete: read-only plan-and-tasks slice (2026-11-27)
 
