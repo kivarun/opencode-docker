@@ -6,6 +6,7 @@ import {
 import {
   PIPELINE_V2_SESSION_CLEANUP_FAILURE_REASON,
   PIPELINE_V2_TERMINAL_FAILURE_REASON,
+  pipelineV2OpenStageIteration,
   type PipelineV2AgentExecutionState,
   type PipelineV2DecisionExecutionState,
   type PipelineV2ExecutionState,
@@ -197,6 +198,57 @@ function hasDurableFailedCleanup(execution: PipelineV2AgentExecutionState): bool
 }
 
 /**
+ * Whether a settled stage-role decision sits on the exact simple
+ * transition boundary: the durable `decision_evaluated` is the last commit
+ * for this execution, the execution/cursor/transition indexes agree, and
+ * the stage execution still belongs to the currently open generation and
+ * iteration. Any lifecycle commit after `decision_evaluated` (iteration or
+ * generation closure, next-stage opening) moves the last commit and/or the
+ * open generation/iteration and must never be recovered by the static
+ * single-transition path.
+ */
+function isSimpleStageDecisionBoundary(
+  state: PipelineV2RunState,
+  execution: PipelineV2DecisionExecutionState,
+): boolean {
+  if (execution.phase !== "evaluated") {
+    return false;
+  }
+  if (execution.generation_index === undefined || execution.iteration_index === undefined) {
+    return false;
+  }
+  if (execution.index !== state.executions.length) {
+    return false;
+  }
+  if (execution.index !== state.transitions.length + 1) {
+    return false;
+  }
+  if (state.cursor.transition_count !== state.transitions.length) {
+    return false;
+  }
+  if (state.cursor.current_state !== execution.state_id) {
+    return false;
+  }
+  const lastCommit = state.commit_history[state.commit_history.length - 1];
+  if (
+    lastCommit === undefined ||
+    lastCommit.kind !== "decision_evaluated" ||
+    lastCommit.execution_index !== execution.index ||
+    lastCommit.revision !== state.revision
+  ) {
+    return false;
+  }
+  const open = pipelineV2OpenStageIteration(state);
+  if (open === null) {
+    return false;
+  }
+  return (
+    open.generation_index === execution.generation_index &&
+    open.iteration_index === execution.iteration_index
+  );
+}
+
+/**
  * Classifies one loader-validated durable run state for the recovery
  * suffix selection. Pure, deterministic and repeatable; the state and
  * the pipeline are never mutated.
@@ -354,7 +406,11 @@ export function classifyPipelineV2ResumeRecovery(
       step: resolved.step,
     });
   }
-  if (last.execution_role !== "control") {
+  if (last.execution_role === "stage") {
+    if (!isSimpleStageDecisionBoundary(state, last)) {
+      return NONE;
+    }
+  } else if (last.execution_role !== "control") {
     return NONE;
   }
   const outcome = decisionRecordOutcome(last);

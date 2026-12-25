@@ -43,6 +43,7 @@ import { acceptPipelineV2PlanningRunPlan } from "../src/pipeline_v2_planning_run
 import { ensurePipelineV2StageIteration } from "../src/pipeline_v2_stage_iteration_controller.ts";
 import { restorePipelineV2AcceptedRunPlan } from "../src/pipeline_v2_run_plan_restore.ts";
 import { classifyPipelineV2ResumeRecovery } from "../src/pipeline_v2_recovery.ts";
+import { inspectPipelineV2Run } from "../src/pipeline_v2_inspect.ts";
 import type { WorkerLogCapture } from "../src/worker_operation.ts";
 import type { PipelineV2WorkerLogState } from "../src/pipeline_v2_state.ts";
 import { parseWorkerLogArtifact } from "../src/pipeline_v2_worker_log.ts";
@@ -342,6 +343,154 @@ const PROPOSAL_R1 = {
   stages: [{ id: "stage-1", template: "development", tasks: [{ id: "task-a", depends_on: [] }] }],
   new_tasks: [{ id: "task-a", body: "Body A" }],
 };
+
+const PROPOSAL_MULTI = {
+  schema_version: 1,
+  kind: "run_plan_proposal",
+  stages: [
+    { id: "stage-1", template: "development", tasks: [{ id: "task-a", depends_on: [] }] },
+    { id: "stage-2", template: "development", tasks: [{ id: "task-b", depends_on: [] }] },
+    { id: "stage-3", template: "development", tasks: [{ id: "task-c", depends_on: [] }] },
+  ],
+  new_tasks: [
+    { id: "task-a", body: "Body A" },
+    { id: "task-b", body: "Body B" },
+    { id: "task-c", body: "Body C" },
+  ],
+};
+
+/** Stage agent -> stage-role decision (alpha -> terminal, beta -> relay -> planning wait). */
+const STAGE_DECISION_PIPELINE = `
+schema_version: 2
+entry_state: architect
+max_transitions: 40
+
+inputs:
+  - id: task
+    type: file
+    protected: true
+  - id: facts_seed
+    type: json
+    protected: false
+    schema: schemas/loose.schema.json
+
+outputs:
+  - id: report
+    required: true
+    source:
+      state_output:
+        state: dev_entry
+        output: report
+
+orchestration:
+  stage_templates:
+    - id: development
+      entry_state: dev_entry
+  execution_roles:
+    - state_id: architect
+      role: planning
+      plan_output: plan
+      stage_wait:
+        reason: stage_iteration_completed
+        actions:
+          - continue_stage
+          - revise_task
+    - state_id: dev_entry
+      role: stage
+      stage_template: development
+    - state_id: gate
+      role: stage
+      stage_template: development
+    - state_id: relay
+      role: stage
+      stage_template: development
+    - state_id: replan
+      role: planning
+      plan_output: plan2
+      stage_wait:
+        reason: stage_iteration_completed
+        actions:
+          - continue_stage
+          - revise_task
+states:
+  - id: architect
+    type: agent
+    profile: architect
+    prompt: prompts/architect.md
+    inputs: []
+    outputs:
+      - id: plan
+        type: json
+        schema: schemas/plan.schema.json
+    timeout_seconds: 60
+    max_attempts: 1
+    transitions:
+      - outcome: completed
+        to: dev_entry
+  - id: dev_entry
+    type: agent
+    profile: coder
+    prompt: prompts/coder.md
+    inputs: []
+    outputs:
+      - id: report
+        type: json
+        schema: schemas/loose.schema.json
+    timeout_seconds: 60
+    max_attempts: 1
+    transitions:
+      - outcome: completed
+        to: gate
+  - id: gate
+    type: decision
+    model: decisions/model.yaml
+    inputs:
+      - id: facts
+        source:
+          pipeline_input: facts_seed
+    transitions:
+      - outcome: alpha
+        to: done
+      - outcome: beta
+        to: relay
+      - outcome: uncovered
+        to: failed_end
+      - outcome: inconsistent_facts
+        to: failed_end
+      - outcome: invalid_facts
+        to: failed_end
+  - id: relay
+    type: agent
+    profile: coder
+    prompt: prompts/coder.md
+    inputs: []
+    outputs: []
+    timeout_seconds: 60
+    max_attempts: 1
+    transitions:
+      - outcome: completed
+        to: replan
+  - id: replan
+    type: agent
+    profile: architect
+    prompt: prompts/architect.md
+    inputs: []
+    outputs:
+      - id: plan2
+        type: json
+        schema: schemas/plan2.schema.json
+    timeout_seconds: 60
+    max_attempts: 1
+    transitions:
+      - outcome: completed
+        to: done
+  - id: done
+    type: terminal
+    result: success
+  - id: failed_end
+    type: terminal
+    result: failed
+`;
 
 const FACTS_ALPHA = JSON.stringify({ f1: true, f2: false });
 const FACTS_BETA = JSON.stringify({ f1: false, f2: true });
@@ -866,10 +1015,11 @@ async function runDecisionActivation(
 async function prefixStageEntry(
   harness: Harness,
   runInputs: RunInputsSnapshot,
+  proposal: unknown = PROPOSAL_R1,
 ): Promise<AcceptedStateOutput[]> {
   const accepted = await runAgentActivation(harness, runInputs, [], "architect", 1, {
     commitTransition: false,
-    outputs: { plan: JSON.stringify(PROPOSAL_R1) },
+    outputs: { plan: JSON.stringify(proposal) },
   });
   await acceptPipelineV2PlanningRunPlan({ pipeline: harness.pipeline, runRoot: harness.dirs.runRoot, sink: harness.recording as never });
   const restored = await restorePipelineV2AcceptedRunPlan({
@@ -2261,6 +2411,593 @@ test("C9: an unexpected entry in the logs namespace refuses artifact_modified wi
     expectRefused(result, "artifact_modified");
     expect(reopened.commands).toHaveLength(0);
     expect(await fingerprint(harness.dirs.runRoot)).toBe(before);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+
+// --- R1: stage-role decision simple-transition recovery --------------------
+
+async function stageDecisionPrefix(
+  harness: Harness,
+  runInputs: RunInputsSnapshot,
+  proposal: unknown = PROPOSAL_R1,
+): Promise<AcceptedStateOutput[]> {
+  const acceptedPlan = await prefixStageEntry(harness, runInputs, proposal);
+  const acceptedWork = await runAgentActivation(harness, runInputs, acceptedPlan, "dev_entry", 2, {
+    outputs: { report: JSON.stringify({ ok: true }) },
+  });
+  await runDecisionActivation(harness, runInputs, acceptedWork, "gate", 3, { commitTransition: false });
+  return acceptedWork;
+}
+
+function expectStageDecisionClassifier(
+  harness: Harness,
+  state: PipelineV2RunState,
+  outcome: string,
+): void {
+  const classification = classifyPipelineV2ResumeRecovery(harness.pipeline, state);
+  expect(classification.kind).toBe("transition");
+  if (classification.kind === "transition") {
+    expect(classification.executionIndex).toBe(3);
+    expect(classification.step).toEqual({
+      from: "gate",
+      outcome,
+      to: outcome === "alpha" ? "done" : "relay",
+      transition_index: outcome === "alpha" ? 0 : 1,
+    });
+  }
+}
+
+async function expectLifecycleStateRefusedWithoutTransition(harness: Harness, label: string): Promise<PipelineV2RunState> {
+  const state = await readDurableState(harness);
+  const parsed = parsePipelineV2RunState(JSON.stringify(state));
+  expect(parsed).toEqual(state);
+  const classification = classifyPipelineV2ResumeRecovery(harness.pipeline, state);
+  expect(classification.kind, label).toBe("none");
+  const before = await fingerprint(harness.dirs.runRoot);
+  const reopened = await reopenHarness(harness);
+  const fake = fakeRuntime();
+  const result = await resumePipelineV2Run({
+    pipeline: harness.pipeline,
+    runId: harness.runId,
+    runRoot: harness.dirs.runRoot,
+    sink: reopened,
+    runtime: fake.runtime,
+  }, NEUTRAL_CONTROL);
+  expectRefused(result, "invalid_state");
+  expect(reopened.commands, label).toHaveLength(0);
+  expect(fake.createCalls, label).toHaveLength(0);
+  expect(fake.runCalls, label).toHaveLength(0);
+  expect(await fingerprint(harness.dirs.runRoot), label).toBe(before);
+  return state;
+}
+
+test("R1-A: settled stage-role decision accepted recovers its single transition, publishes outputs and reaches done", async () => {
+  const harness = await setupHarness(STAGE_DECISION_PIPELINE, "r1-a", { facts: FACTS_ALPHA });
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await stageDecisionPrefix(harness, runInputs);
+    const beforeState = await readDurableState(harness);
+    expect(beforeState.commit_history[beforeState.commit_history.length - 1]).toEqual({
+      revision: beforeState.revision,
+      kind: "decision_evaluated",
+      execution_index: 3,
+    });
+    expect(beforeState.cursor).toEqual({ current_state: "gate", transition_count: 2 });
+    expect(beforeState.executions).toHaveLength(3);
+    expect(beforeState.transitions).toHaveLength(2);
+    const lastExecution = beforeState.executions[2];
+    if (lastExecution === undefined || lastExecution.type !== "decision") {
+      throw new Error("expected the stage-role decision execution");
+    }
+    expect(lastExecution.execution_role).toBe("stage");
+    expect(lastExecution.phase).toBe("evaluated");
+    expect(lastExecution.generation_index).toBe(1);
+    expect(lastExecution.iteration_index).toBe(1);
+    expectStageDecisionClassifier(harness, beforeState, "alpha");
+
+    const inspected = await inspectPipelineV2Run({ runId: harness.runId, stateRoot: harness.dirs.stateRoot });
+    if (!inspected.ok) throw new Error(`unexpected inspect failure: ${JSON.stringify(inspected)}`);
+    expect(inspected.boundary).toEqual({
+      kind: "resumable",
+      stateId: "gate",
+      transitionCount: 2,
+    });
+
+    const reopened = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    const result = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: harness.runId,
+      runRoot: harness.dirs.runRoot,
+      sink: reopened,
+      runtime: fake.runtime,
+    }, NEUTRAL_CONTROL);
+    const state = expectResumeOk(result);
+    expect(state.status).toBe("success");
+    expect(state.terminal).toEqual({ state_id: "done", result: "success" });
+    expect(kinds(reopened)).toEqual([
+      "transition_committed",
+      "terminal_reached",
+      "run_outputs_published",
+      "run_succeeded",
+    ]);
+    const committed = reopened.commands[0] as { step: Record<string, unknown>; executionIndex: number };
+    expect(committed.step).toEqual({
+      from: "gate",
+      outcome: "alpha",
+      to: "done",
+      transition_index: 0,
+    });
+    expect(committed.executionIndex).toBe(3);
+    expect(state.transitions).toHaveLength(3);
+    expect(state.transitions[2]).toEqual({
+      index: 0,
+      from: "gate",
+      outcome: "alpha",
+      to: "done",
+      execution_index: 3,
+    });
+    expect(fake.createCalls).toHaveLength(0);
+    expect(fake.runCalls).toHaveLength(0);
+    expect(state.executions.map((execution) => execution.state_id)).toEqual([
+      "architect",
+      "dev_entry",
+      "gate",
+    ]);
+    expect(state.run_outputs?.map((entry) => entry.id)).toEqual(["report"]);
+    expect(await readFile(join(harness.dirs.runRoot, "outputs", "report"), "utf8")).toBe(
+      JSON.stringify({ ok: true }),
+    );
+
+    // repeated resume on the finalized run is refused with zero writes
+    const beforeRepeat = await fingerprint(harness.dirs.runRoot);
+    const reopenedAgain = await reopenHarness(harness);
+    const repeated = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: harness.runId,
+      runRoot: harness.dirs.runRoot,
+      sink: reopenedAgain,
+      runtime: fakeRuntime().runtime,
+    }, NEUTRAL_CONTROL);
+    expectRefused(repeated, "invalid_state");
+    expect(reopenedAgain.commands).toHaveLength(0);
+    expect(await fingerprint(harness.dirs.runRoot)).toBe(beforeRepeat);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R1-B: settled stage-role decision changes_requested recovers to relay, executes relay once and enters trusted wait", async () => {
+  const harness = await setupHarness(STAGE_DECISION_PIPELINE, "r1-b", { facts: FACTS_BETA });
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await stageDecisionPrefix(harness, runInputs);
+    const beforeState = await readDurableState(harness);
+    expect(beforeState.commit_history[beforeState.commit_history.length - 1]?.kind).toBe("decision_evaluated");
+    const lastExecution = beforeState.executions[2];
+    if (lastExecution === undefined || lastExecution.type !== "decision") {
+      throw new Error("expected the stage-role decision execution");
+    }
+    expect(lastExecution.result?.outcome).toBe("beta");
+    expectStageDecisionClassifier(harness, beforeState, "beta");
+    const planRevisionsBefore = beforeState.plan_revisions.map((entry) => entry.revision);
+    const taskRevisionsBefore = beforeState.task_revisions.map((entry) => `${entry.task_id}@${entry.revision}`);
+    const generationBefore = beforeState.generations[0];
+    if (generationBefore === undefined) throw new Error("missing stage generation");
+
+    const inspected = await inspectPipelineV2Run({ runId: harness.runId, stateRoot: harness.dirs.stateRoot });
+    if (!inspected.ok) throw new Error(`unexpected inspect failure: ${JSON.stringify(inspected)}`);
+    expect(inspected.boundary).toEqual({
+      kind: "resumable",
+      stateId: "gate",
+      transitionCount: 2,
+    });
+
+    const reopened = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    const result = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: harness.runId,
+      runRoot: harness.dirs.runRoot,
+      sink: reopened,
+      runtime: fake.runtime,
+    }, NEUTRAL_CONTROL);
+    const state = expectWaiting(result);
+    expect(kinds(reopened)).toEqual([
+      "transition_committed",
+      "start_agent_execution",
+      "agent_data_prepared",
+      "agent_execution_session_created",
+      "agent_tool_session_created",
+      "agent_running",
+      "agent_outputs_accepted",
+      "agent_cleanup_completed",
+      "transition_committed",
+      "run_waiting",
+    ]);
+    expect(fake.runCalls).toEqual(["relay"]);
+    expect(fake.createCalls.map((entry) => entry.stateId)).toEqual(["relay", "relay"]);
+    expect(state.executions.map((execution) => execution.state_id)).toEqual([
+      "architect",
+      "dev_entry",
+      "gate",
+      "relay",
+    ]);
+    expect(state.transitions).toEqual([
+      { index: 0, from: "architect", outcome: "completed", to: "dev_entry", execution_index: 1 },
+      { index: 0, from: "dev_entry", outcome: "completed", to: "gate", execution_index: 2 },
+      { index: 1, from: "gate", outcome: "beta", to: "relay", execution_index: 3 },
+      { index: 0, from: "relay", outcome: "completed", to: "replan", execution_index: 4 },
+    ]);
+    expect(state.waits).toHaveLength(1);
+    expect(state.waits[0]).toMatchObject({
+      index: 1,
+      transition_count: 4,
+      state_id: "replan",
+      reason: "stage_iteration_completed",
+      actions: [
+        { id: "continue_stage", to: "dev_entry" },
+        { id: "revise_task", to: "replan" },
+      ],
+    });
+    expect(state.waits[0]?.response).toBeUndefined();
+    expect(state.grants).toEqual([]);
+    expect(state.generations).toEqual([generationBefore]);
+    expect(state.plan_revisions.map((entry) => entry.revision)).toEqual(planRevisionsBefore);
+    expect(state.task_revisions.map((entry) => `${entry.task_id}@${entry.revision}`)).toEqual(
+      taskRevisionsBefore,
+    );
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R1-C: control-role decision recovery is unchanged", async () => {
+  const harness = await setupHarness(controlPipelineYaml(false), "r1-c-control", { facts: FACTS_ALPHA });
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    const accepted = await runAgentActivation(harness, runInputs, [], "coder", 1);
+    await runDecisionActivation(harness, runInputs, accepted, "check", 2, { commitTransition: false });
+    const classification = classifyPipelineV2ResumeRecovery(
+      harness.pipeline,
+      await readDurableState(harness),
+    );
+    expect(classification).toEqual({
+      kind: "transition",
+      executionIndex: 2,
+      step: { from: "check", outcome: "alpha", to: "done", transition_index: 0 },
+    });
+    const reopened = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    const result = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: harness.runId,
+      runRoot: harness.dirs.runRoot,
+      sink: reopened,
+      runtime: fake.runtime,
+    }, NEUTRAL_CONTROL);
+    const state = expectResumeOk(result);
+    expect(state.status).toBe("success");
+    expect(kinds(reopened)).toEqual([
+      "transition_committed",
+      "terminal_reached",
+      "run_outputs_published",
+      "run_succeeded",
+    ]);
+    expect(fake.createCalls).toHaveLength(0);
+    expect(fake.runCalls).toHaveLength(0);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R1-C: evaluating stage decision is not a transition recovery window", async () => {
+  const harness = await setupHarness(STAGE_DECISION_PIPELINE, "r1-c-evaluating", { facts: FACTS_ALPHA });
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    const acceptedPlan = await prefixStageEntry(harness, runInputs);
+    const acceptedWork = await runAgentActivation(harness, runInputs, acceptedPlan, "dev_entry", 2, {
+      outputs: { report: JSON.stringify({ ok: true }) },
+    });
+    const prepared = await prepareDecisionStateData(harness.pipeline, runInputs, acceptedWork, "gate", 3);
+    await harness.recording.dispatch({
+      kind: "start_decision_execution",
+      stateId: "gate",
+      inputDigest: prepared.input_digest,
+      ...startRoleArgs(harness.pipeline, "gate", harness.recording.snapshot),
+    });
+    const state = await readDurableState(harness);
+    expect(classifyPipelineV2ResumeRecovery(harness.pipeline, state)).toEqual({ kind: "none" });
+    const inspected = await inspectPipelineV2Run({ runId: harness.runId, stateRoot: harness.dirs.stateRoot });
+    if (!inspected.ok) throw new Error(`unexpected inspect failure: ${JSON.stringify(inspected)}`);
+    expect(inspected.boundary).toEqual({
+      kind: "in_flight",
+      executionIndex: 3,
+      stateId: "gate",
+      executionRole: "stage",
+      phase: "evaluating",
+    });
+    const before = await fingerprint(harness.dirs.runRoot);
+    const reopened = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    const result = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: harness.runId,
+      runRoot: harness.dirs.runRoot,
+      sink: reopened,
+      runtime: fake.runtime,
+    }, NEUTRAL_CONTROL);
+    expectRefused(result, "invalid_state");
+    expect(reopened.commands).toHaveLength(0);
+    expect(fake.createCalls).toHaveLength(0);
+    expect(fake.runCalls).toHaveLength(0);
+    expect(await fingerprint(harness.dirs.runRoot)).toBe(before);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R1-C: failed stage decision keeps the existing run-finalization recovery", async () => {
+  const harness = await setupHarness(STAGE_DECISION_PIPELINE, "r1-c-failed", { facts: FACTS_ALPHA });
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    const acceptedPlan = await prefixStageEntry(harness, runInputs);
+    const acceptedWork = await runAgentActivation(harness, runInputs, acceptedPlan, "dev_entry", 2, {
+      outputs: { report: JSON.stringify({ ok: true }) },
+    });
+    const prepared = await prepareDecisionStateData(harness.pipeline, runInputs, acceptedWork, "gate", 3);
+    await harness.recording.dispatch({
+      kind: "start_decision_execution",
+      stateId: "gate",
+      inputDigest: prepared.input_digest,
+      ...startRoleArgs(harness.pipeline, "gate", harness.recording.snapshot),
+    });
+    await harness.recording.dispatch({ kind: "decision_failed", reason: "internal_error" });
+    const state = await readDurableState(harness);
+    expect(classifyPipelineV2ResumeRecovery(harness.pipeline, state)).toEqual({
+      kind: "run-finalization",
+      command: { kind: "run_failed", reason: "internal_error" },
+    });
+    const reopened = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    const result = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: harness.runId,
+      runRoot: harness.dirs.runRoot,
+      sink: reopened,
+      runtime: fake.runtime,
+    }, NEUTRAL_CONTROL);
+    const failed = expectResumeFailed(result, "internal_error");
+    expect(failed.status).toBe("failed");
+    expect(kinds(reopened)).toEqual(["run_failed"]);
+    expect(fake.createCalls).toHaveLength(0);
+    expect(fake.runCalls).toHaveLength(0);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R1-C: unknown stage decision outcome refuses pipeline_mismatch with zero writes", async () => {
+  const harness = await setupHarness(STAGE_DECISION_PIPELINE, "r1-c-unknown", { facts: FACTS_ALPHA });
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    const acceptedPlan = await prefixStageEntry(harness, runInputs);
+    const acceptedWork = await runAgentActivation(harness, runInputs, acceptedPlan, "dev_entry", 2, {
+      outputs: { report: JSON.stringify({ ok: true }) },
+    });
+    await runDecisionActivation(harness, runInputs, acceptedWork, "gate", 3, {
+      commitTransition: false,
+      record: {
+        status: "selected",
+        outcome: "ghost_outcome",
+        decision: "ghost_outcome",
+        rule_id: "ghost_rule",
+        active_constraint_ids: [],
+      },
+    });
+    const state = await readDurableState(harness);
+    const classification = classifyPipelineV2ResumeRecovery(harness.pipeline, state);
+    expect(classification).toEqual({ kind: "pipeline-mismatch" });
+    const inspected = await inspectPipelineV2Run({ runId: harness.runId, stateRoot: harness.dirs.stateRoot });
+    expect(inspected).toEqual({
+      ok: false,
+      exitCode: 1,
+      runId: harness.runId,
+      runRoot: harness.dirs.runRoot,
+      reason: "pipeline_mismatch",
+    });
+    const before = await fingerprint(harness.dirs.runRoot);
+    const reopened = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    const result = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: harness.runId,
+      runRoot: harness.dirs.runRoot,
+      sink: reopened,
+      runtime: fake.runtime,
+    }, NEUTRAL_CONTROL);
+    expectRefused(result, "pipeline_mismatch");
+    expect(reopened.commands).toHaveLength(0);
+    expect(fake.createCalls).toHaveLength(0);
+    expect(fake.runCalls).toHaveLength(0);
+    expect(await fingerprint(harness.dirs.runRoot)).toBe(before);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R1-C: foreign pipeline identity refuses the stage-role decision recovery with zero writes", async () => {
+  const harness = await setupHarness(STAGE_DECISION_PIPELINE, "r1-c-foreign", { facts: FACTS_ALPHA });
+  const other = await setupHarness(STAGE_DECISION_PIPELINE, "r1-c-foreign-other", { facts: FACTS_ALPHA });
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await stageDecisionPrefix(harness, runInputs);
+    const before = await fingerprint(harness.dirs.runRoot);
+    const reopened = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    const result = await resumePipelineV2Run({
+      pipeline: other.pipeline,
+      runId: harness.runId,
+      runRoot: harness.dirs.runRoot,
+      sink: reopened,
+      runtime: fake.runtime,
+    }, NEUTRAL_CONTROL);
+    expectRefused(result, "pipeline_mismatch");
+    expect(reopened.commands).toHaveLength(0);
+    expect(fake.createCalls).toHaveLength(0);
+    expect(fake.runCalls).toHaveLength(0);
+    expect(await fingerprint(harness.dirs.runRoot)).toBe(before);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+    await rm(other.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R1-C: an already committed stage decision transition resumes without a second transition or worker", async () => {
+  const harness = await setupHarness(STAGE_DECISION_PIPELINE, "r1-c-committed", { facts: FACTS_ALPHA });
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    const acceptedPlan = await prefixStageEntry(harness, runInputs);
+    const acceptedWork = await runAgentActivation(harness, runInputs, acceptedPlan, "dev_entry", 2, {
+      outputs: { report: JSON.stringify({ ok: true }) },
+    });
+    await runDecisionActivation(harness, runInputs, acceptedWork, "gate", 3);
+    const state = await readDurableState(harness);
+    expect(state.transitions).toHaveLength(3);
+    expect(state.transitions[2]).toEqual({
+      index: 0,
+      from: "gate",
+      outcome: "alpha",
+      to: "done",
+      execution_index: 3,
+    });
+    expect(classifyPipelineV2ResumeRecovery(harness.pipeline, state)).toEqual({ kind: "none" });
+    const reopened = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    const result = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: harness.runId,
+      runRoot: harness.dirs.runRoot,
+      sink: reopened,
+      runtime: fake.runtime,
+    }, NEUTRAL_CONTROL);
+    const success = expectResumeOk(result);
+    expect(success.status).toBe("success");
+    expect(kinds(reopened)).toEqual([
+      "terminal_reached",
+      "run_outputs_published",
+      "run_succeeded",
+    ]);
+    expect(fake.createCalls).toHaveLength(0);
+    expect(fake.runCalls).toHaveLength(0);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R1-D: lifecycle commits after decision_evaluated are never simple-transition recovery", async () => {
+  const harness = await setupHarness(STAGE_DECISION_PIPELINE, "r1-d-lifecycle", { facts: FACTS_ALPHA });
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await stageDecisionPrefix(harness, runInputs, PROPOSAL_MULTI);
+    await harness.recording.dispatch({
+      kind: "stage_iteration_closed",
+      generationIndex: 1,
+      iterationIndex: 1,
+      by: "normal_close",
+    });
+    const afterIterationClose = await expectLifecycleStateRefusedWithoutTransition(
+      harness,
+      "stage_iteration_closed",
+    );
+    expect(afterIterationClose.generations[0]?.iterations[0]?.closed).toEqual({
+      by: "normal_close",
+      closed_transition_count: 2,
+    });
+
+    await harness.recording.dispatch({
+      kind: "stage_generation_closed",
+      generationIndex: 1,
+      by: "next_stage",
+    });
+    const afterGenerationClose = await expectLifecycleStateRefusedWithoutTransition(
+      harness,
+      "stage_generation_closed(next_stage)",
+    );
+    expect(afterGenerationClose.generations[0]?.closed).toEqual({
+      by: "next_stage",
+      closed_transition_count: 2,
+    });
+
+    const planSha = afterGenerationClose.plan_revisions[afterGenerationClose.plan_revisions.length - 1]?.sha256;
+    if (planSha === undefined) throw new Error("missing accepted plan digest");
+    const transitionCount = afterGenerationClose.cursor.transition_count;
+    await harness.recording.dispatch({
+      kind: "stage_generation_opened",
+      stageId: "stage-2",
+      stagePosition: 2,
+      templateId: "development",
+      planSha256: planSha,
+      initialBudget: 2,
+      transitionCount,
+    });
+    const afterNextGeneration = await expectLifecycleStateRefusedWithoutTransition(
+      harness,
+      "stage_generation_opened(stage-2)",
+    );
+    expect(afterNextGeneration.generations[1]).toMatchObject({
+      index: 2,
+      stage_id: "stage-2",
+      stage_position: 2,
+      template_id: "development",
+      plan_sha256: planSha,
+      opened_transition_count: transitionCount,
+      iteration_count: 0,
+    });
+
+    await harness.recording.dispatch({
+      kind: "stage_iteration_opened",
+      generationIndex: 2,
+      iterationIndex: 1,
+      transitionCount,
+    });
+    const afterNextIteration = await expectLifecycleStateRefusedWithoutTransition(
+      harness,
+      "stage_iteration_opened(stage-2, iteration 1)",
+    );
+    expect(afterNextIteration.generations[1]?.open_iteration).toEqual({
+      index: 1,
+      opened_transition_count: transitionCount,
+    });
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R1-D: final_stage generation closure after decision_evaluated is not simple-transition recovery", async () => {
+  const harness = await setupHarness(STAGE_DECISION_PIPELINE, "r1-d-final", { facts: FACTS_ALPHA });
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await stageDecisionPrefix(harness, runInputs, PROPOSAL_MULTI);
+    await harness.recording.dispatch({
+      kind: "stage_iteration_closed",
+      generationIndex: 1,
+      iterationIndex: 1,
+      by: "normal_close",
+    });
+    await harness.recording.dispatch({
+      kind: "stage_generation_closed",
+      generationIndex: 1,
+      by: "final_stage",
+    });
+    const state = await expectLifecycleStateRefusedWithoutTransition(harness, "stage_generation_closed(final_stage)");
+    expect(state.generations[0]?.closed).toEqual({
+      by: "final_stage",
+      closed_transition_count: 2,
+    });
   } finally {
     await rm(harness.dirs.root, { recursive: true, force: true });
   }
