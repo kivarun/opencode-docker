@@ -2176,6 +2176,9 @@ entry_state: architect
 max_transitions: 20
 
 inputs:
+  - id: task
+    type: file
+    protected: true
   - id: facts_seed
     type: json
     protected: false
@@ -2268,6 +2271,8 @@ test("a pipeline without orchestration metadata refuses the resume before any ef
 test("the resumed stage execution carries the compiled role and the open iteration", async () => {
   const harness = await setupHarness(PIPELINE_RESUME_STAGE);
   const runInputs = await prefixCreateRun(harness);
+  const protectedInput = runInputs.inputs.find((input) => input.id === "task");
+  if (protectedInput === undefined) throw new Error("the resume-stage fixture lost its protected task input");
   const accepted: AcceptedStateOutput[] = [];
   // the planning execution settles UNBOUND; the plan revision is accepted
   // while the architect's transition is not yet committed
@@ -2291,11 +2296,44 @@ test("the resumed stage execution carries the compiled role and the open iterati
     outputs: architectRecords.map((record) => ({ id: record.output, digest: record.digest })), workerLog: { status: "unavailable" }
   });
   await harness.recording.dispatch({ kind: "agent_cleanup_completed" });
-  await harness.recording.dispatch({
-    kind: "plan_revision_accepted",
-    planRevision: 1,
-    planSha256: "b".repeat(64),
-    originExecution: 1,
+  const taskA = prepareTaskRevisionManifest({
+    schema_version: 1,
+    kind: "task_revision",
+    run_id: harness.runId,
+    task_id: "task-a",
+    revision: 1,
+    previous_sha256: null,
+    origin: "planning_proposal",
+    body: "RESUME-STAGE-TASK-BODY",
+  });
+  const plan1 = preparePlanRevisionManifest({
+    schema_version: 1,
+    kind: "plan_revision",
+    run_id: harness.runId,
+    revision: 1,
+    previous_sha256: null,
+    root_task: { input_id: "task", sha256: protectedInput.digest },
+    origin_execution: 1,
+    stages: [
+      {
+        id: "stage-1",
+        template: "development",
+        tasks: [{ id: "task-a", revision: 1, sha256: taskA.sha256, depends_on: [] }],
+      },
+    ],
+  });
+  const candidate = preparePipelineV2RunPlanCandidate({
+    plan: plan1,
+    taskRevisions: [taskA],
+    previousPlan: null,
+    previousTaskRevisions: [],
+    protectedInputDigest: protectedInput.digest,
+  });
+  const acceptedPlan = await acceptPipelineV2RunPlanCandidate({
+    pipeline: harness.pipeline,
+    runRoot: harness.dirs.runRoot,
+    sink: harness.recording,
+    candidate,
   });
   const architectTarget = transitionTarget(harness.pipeline, "architect", "completed");
   await harness.recording.dispatch({
@@ -2307,10 +2345,10 @@ test("the resumed stage execution carries the compiled role and the open iterati
   // the controller hook lifecycle: generation 1 and iteration 1 open at anchor 2
   await harness.recording.dispatch({
     kind: "stage_generation_opened",
-    stageId: "development",
+    stageId: "stage-1",
     stagePosition: 1,
     templateId: "development",
-    planSha256: "b".repeat(64),
+    planSha256: acceptedPlan.compiled_plan.plan_sha256,
     initialBudget: 2,
     transitionCount: 2,
   });

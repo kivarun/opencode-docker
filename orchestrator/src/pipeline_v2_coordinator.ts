@@ -135,7 +135,10 @@ import {
 import { compiledTransitionFor } from "./pipeline_engine.ts";
 import { pipelineV2RunPipelineIdentity } from "./pipeline_v2_digest.ts";
 import { compiledExecutionRoleFor, type CompiledPipelineV2StageWait } from "./pipeline_v2_orchestration.ts";
-import { restorePipelineV2AcceptedRunPlan } from "./pipeline_v2_run_plan_restore.ts";
+import { restorePipelineV2AcceptedRunPlan, PipelineV2RunPlanRestoreError } from "./pipeline_v2_run_plan_restore.ts";
+import { PipelineV2RunPlanStoreError } from "./pipeline_v2_run_plan_store.ts";
+import { PipelineV2RunPlanManifestError } from "./pipeline_v2_run_plan_manifests.ts";
+import { compiledStageForGenerationBinding } from "./pipeline_v2_generation_binding_internal.ts";
 import { restorePipelineV2PlanningAcceptanceContext } from "./pipeline_v2_resume_context.ts";
 import { enterPipelineV2Wait, PipelineV2WaitControllerError } from "./pipeline_v2_wait_controller.ts";
 import type { PipelineV2WaitManifestAction } from "./pipeline_v2_wait_manifest.ts";
@@ -1822,19 +1825,9 @@ async function continuePipelineV2Coordination(
     if (generation === undefined || generation.index !== open.generation_index) {
       throw violation("the open generation is not the durable generation record");
     }
-    if (generation.plan_sha256 !== compiledPlan.plan_sha256) {
-      throw violation("the open generation does not belong to the accepted plan revision");
-    }
-    const stageIndex = compiledPlan.stages.findIndex((stage) => stage.id === open.stage_id);
-    const stage = stageIndex >= 0 ? compiledPlan.stages[stageIndex] : undefined;
-    if (stageIndex < 0 || stage === undefined) {
-      throw violation("the open generation's stage is not part of the accepted plan revision");
-    }
-    if (stage.template !== open.template_id) {
-      throw violation("the open generation's stage template does not match the accepted plan");
-    }
-    if (stageIndex + 1 !== generation.stage_position) {
-      throw violation("the open generation's stage position does not match the accepted plan");
+    const stage = compiledStageForGenerationBinding(compiledPlan, generation);
+    if (stage === null) {
+      throw violation("the open generation does not bind the accepted plan stage");
     }
     const actions: PipelineV2WaitManifestAction[] = [];
     for (const actionId of stageWait.actions) {
@@ -2924,6 +2917,51 @@ function resumeRefusal(
 }
 
 /**
+ * The one compiled-plan binding validation at the execution boundary. Only
+ * the current open stage generation is checked against the accepted plan
+ * restored from the durable ledger; historical closed generations are never
+ * compared with the latest plan. Runs without an open stage generation do
+ * not touch the run-plan store. Read-only and zero-effect.
+ */
+async function validateOpenStageGenerationBinding(
+  pipeline: ResolvedPipelineV2,
+  state: PipelineV2RunState,
+  runRoot: string,
+): Promise<PipelineV2ResumeRefusalReason | null> {
+  const open = state.generations.find((generation) => generation.closed === undefined);
+  if (open === undefined) return null;
+  let restored: Awaited<ReturnType<typeof restorePipelineV2AcceptedRunPlan>>;
+  try {
+    restored = await restorePipelineV2AcceptedRunPlan({ pipeline, runRoot, state });
+  } catch (cause) {
+    if (cause instanceof PipelineV2RunPlanRestoreError) {
+      switch (cause.reason) {
+        case "artifact_missing":
+          return "artifact_missing";
+        case "artifact_mismatch":
+          return "artifact_modified";
+        case "pipeline_mismatch":
+          return "pipeline_mismatch";
+        case "invalid_state":
+          return "invalid_state";
+        case "invalid_options":
+          return "internal_error";
+      }
+    }
+    if (cause instanceof PipelineV2RunPlanStoreError) {
+      return cause.reason === "io_failure" ? "internal_error" : "artifact_modified";
+    }
+    if (cause instanceof PipelineV2RunPlanManifestError) {
+      return "artifact_modified";
+    }
+    return "internal_error";
+  }
+  return compiledStageForGenerationBinding(restored.compiled_plan, open) === null
+    ? "pipeline_mismatch"
+    : null;
+}
+
+/**
  * Continues an already durable pipeline v2 run from its clean active
  * boundary through the same single continuation chain fresh coordination
  * uses. The entrypoint is wired into the production runner
@@ -3098,6 +3136,22 @@ export async function resumePipelineV2Run(
       return resumeRefusal(cause.reason, durableState);
     }
     return resumeRefusal("internal_error", durableState);
+  }
+
+  // 6b. Pre-execution compiled-plan binding validation of the current open
+  //     stage generation. It runs only after the read-only restore and
+  //     before any recovery suffix, engine callback, durable dispatch,
+  //     Session or worker; runs without an open generation skip the
+  //     run-plan store entirely, and historical closed generations are not
+  //     compared with the latest plan.
+  let bindingRefusal: PipelineV2ResumeRefusalReason | null;
+  try {
+    bindingRefusal = await validateOpenStageGenerationBinding(pipeline, durableState, runRoot);
+  } catch {
+    return resumeRefusal("internal_error", durableState);
+  }
+  if (bindingRefusal !== null) {
+    return resumeRefusal(bindingRefusal, durableState);
   }
 
   // 7. The shared continuation chain: restored cursor seed, restored input

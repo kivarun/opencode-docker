@@ -1544,7 +1544,7 @@ async function readDurableState2(harness: RunnerHarness): Promise<PipelineV2RunS
   return parsePipelineV2RunState(await readFile(harness.statePath, "utf8"));
 }
 
-test("15b. a missing accepted plan artifact fails the derivation before any dispatch, without run_failed", async () => {
+test("15b. a missing accepted plan artifact preserves artifact_missing before execution, without run_failed", async () => {
   const runId = "wait-entry-no-plan";
   const harness = await makeHarness("wait-entry-no-plan", runId);
   const prefix = await prefixStageEntry(harness, runId);
@@ -1561,9 +1561,10 @@ test("15b. a missing accepted plan artifact fails the derivation before any disp
   expect(call.result.ok).toBe(false);
   const failure = call.result as Record<string, unknown>;
   expect("waiting" in failure).toBe(false);
-  expect(failure.reason).toBe("internal_error");
-  // no dispatch at all: the recognizer's derivation failed before the
-  // wait entry, the boundary stays retryable, nothing was written
+  expect(failure.reason).toBe("artifact_missing");
+  // no dispatch at all: the pre-execution generation-binding validation
+  // failed before the wait entry and before any execution, the boundary
+  // stays retryable, nothing was written
   expect(call.recording.commands).toHaveLength(0);
   expect((await readDurableState(harness)).revision).toBe(revisionBefore);
   expect((await readDurableState(harness)).failure).toBeUndefined();
@@ -1593,10 +1594,12 @@ test("source restrictions: no new machinery, the sentinel stays private, no wait
   expect(coordinator).not.toContain("reducePipelineV2RunCommand");
   expect(coordinator).not.toContain("publishPipelineV2WaitRequest");
   expect(coordinator).not.toContain("preparePipelineV2WaitRequest");
-  // the two single restores: the compiled plan of the wait derivation and
-  // the planning-acceptance context of the plan-ready seam — each exactly
-  // one import and one call, no second restore mechanism
-  expect(coordinator.match(/restorePipelineV2AcceptedRunPlan/g)).toHaveLength(2);
+  // the single accepted-plan restore owner is imported once and used by the
+  // pre-execution generation-binding check and the wait derivation; the
+  // planning-acceptance restore is likewise a single import/call — no second
+  // restore mechanism
+  expect(coordinator.match(/await restorePipelineV2AcceptedRunPlan\(/g)).toHaveLength(2);
+  expect(coordinator.match(/restorePipelineV2AcceptedRunPlan/g)).toHaveLength(4);
   expect(coordinator.match(/await restorePipelineV2PlanningAcceptanceContext\(/g)).toHaveLength(1);
   expect(coordinator.match(/import \{ restorePipelineV2PlanningAcceptanceContext \}/g)).toHaveLength(1);
   // no new failure reason: the state vocabulary is untouched

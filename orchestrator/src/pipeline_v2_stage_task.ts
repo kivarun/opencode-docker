@@ -53,6 +53,7 @@ import {
 } from "./pipeline_v2_run_plan_store.ts";
 import { PipelineV2RunPlanManifestError } from "./pipeline_v2_run_plan_manifests.ts";
 import { restorePipelineV2AcceptedRunPlan, PipelineV2RunPlanRestoreError } from "./pipeline_v2_run_plan_restore.ts";
+import { compiledStageForGenerationBinding } from "./pipeline_v2_generation_binding_internal.ts";
 
 /** The dedicated digest domain of the exact worker-visible task body bytes. */
 const STAGE_TASK_BODY_DIGEST_DOMAIN = "pipeline-v2-stage-task-body\0";
@@ -176,18 +177,9 @@ export async function resolvePipelineV2StageTaskContext(options: {
     }
     throw cause;
   }
-  if (compiledPlan.plan_sha256 !== generation.plan_sha256) {
-    throw stageTaskFailure(
-      "the restored accepted plan digest does not match the open generation's bound plan digest",
-    );
-  }
   const stagePosition = generation.stage_position;
-  const compiledStage = compiledPlan.stages[stagePosition - 1];
-  if (
-    compiledStage === undefined ||
-    compiledStage.id !== generation.stage_id ||
-    compiledStage.template !== generation.template_id
-  ) {
+  const compiledStage = compiledStageForGenerationBinding(compiledPlan, generation);
+  if (compiledStage === null) {
     throw stageTaskFailure(
       `the accepted plan does not bind stage ${JSON.stringify(generation.stage_id)} at position ${stagePosition} with template ${JSON.stringify(generation.template_id)}`,
     );
