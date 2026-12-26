@@ -33,7 +33,9 @@ import { PipelineV2RunStateSink } from "../src/pipeline_v2_state_sink.ts";
 import { startRoleArgs } from "./pipeline_v2_state_fixtures.ts";
 import { acceptPipelineV2PlanningRunPlan } from "../src/pipeline_v2_planning_run_plan_controller.ts";
 import { ensurePipelineV2StageIteration } from "../src/pipeline_v2_stage_iteration_controller.ts";
-import { restorePipelineV2AcceptedRunPlan } from "../src/pipeline_v2_run_plan_restore.ts";
+import { restorePipelineV2AcceptedRunPlan, PipelineV2RunPlanRestoreError } from "../src/pipeline_v2_run_plan_restore.ts";
+import { resumePipelineV2RunAfterPlanningRunPlanHandoff } from "../src/pipeline_v2_planning_run_plan_resume_controller.ts";
+import { applyPipelineV2PlanReadyContinuation } from "../src/pipeline_v2_plan_ready_auto_controller.ts";
 import { applyPipelineV2ReviseTaskIntervention } from "../src/pipeline_v2_revise_task_intervention_controller.ts";
 import {
   inspectPipelineV2Run,
@@ -421,6 +423,23 @@ states:
     result: success
 `;
 
+function stageToPlanningCycleYaml(planReady: boolean): string {
+  const withPolicy = PIPELINE_STAGE_TO_PLANNING.replace(
+    `    - state_id: planner2
+      role: planning
+      plan_output: plan2
+      stage_wait:`,
+    `    - state_id: planner2
+      role: planning
+      plan_output: plan2${planReady ? `
+      plan_ready:
+        stage_position: 1
+        initial_budget: 2` : ""}
+      stage_wait:`,
+  );
+  return withPolicy.replace("        to: done", "        to: dev_entry");
+}
+
 /** An entry-terminal pipeline with zero executions. */
 const PIPELINE_ENTRY_TERMINAL = `
 schema_version: 2
@@ -475,6 +494,33 @@ const PROPOSAL_R2_REORDERED = {
   stages: [
     { id: "stage-2", template: "development", tasks: [{ id: "task-b", depends_on: [] }] },
     { id: "stage-1", template: "development", tasks: [{ id: "task-a", depends_on: [] }] },
+    { id: "stage-3", template: "development", tasks: [{ id: "task-c", depends_on: [] }] },
+  ],
+  new_tasks: [],
+};
+
+const PROPOSAL_R2_WITHOUT_REVISED_TASK = {
+  schema_version: 1,
+  kind: "run_plan_proposal",
+  stages: [
+    { id: "stage-2", template: "development", tasks: [{ id: "task-b", depends_on: [] }] },
+    { id: "stage-3", template: "development", tasks: [{ id: "task-c", depends_on: [] }] },
+  ],
+  new_tasks: [],
+};
+
+const PROPOSAL_R2_MOVED_REVISED_TASK = {
+  schema_version: 1,
+  kind: "run_plan_proposal",
+  stages: [
+    {
+      id: "stage-2",
+      template: "development",
+      tasks: [
+        { id: "task-b", depends_on: [] },
+        { id: "task-a", depends_on: [] },
+      ],
+    },
     { id: "stage-3", template: "development", tasks: [{ id: "task-c", depends_on: [] }] },
   ],
   new_tasks: [],
@@ -1005,12 +1051,33 @@ async function mutateGenerationStageId(
 async function expectInspectBindingFailure(
   harness: Harness,
   label: string,
-  reason: "pipeline_mismatch" | "artifact_missing" | "artifact_modified" = "pipeline_mismatch",
+  reason: Extract<PipelineV2InspectOutcome, { ok: false }>["reason"] = "pipeline_mismatch",
 ): Promise<void> {
   const { before, after, outcome } = await inspectRun(harness);
   expect(outcome.ok, label).toBe(false);
   expectFailure(outcome, reason, { runRoot: harness.dirs.runRoot });
   expect(after, label).toBe(before);
+}
+
+async function expectContinuationBindingRefusal(
+  harness: Harness,
+  label: string,
+  fake: FakeRuntimeHandle,
+  invoke: () => Promise<unknown>,
+): Promise<void> {
+  const before = await fingerprint(harness.dirs.runRoot);
+  const commandsBefore = harness.recording.commands.length;
+  const failure = await invoke().then(
+    () => null,
+    (cause: unknown) => cause,
+  );
+  expect(failure, `${label}: thrown typed refusal`).not.toBeNull();
+  expect(failure, `${label}: error owner`).toBeInstanceOf(PipelineV2RunPlanRestoreError);
+  expect((failure as { reason?: unknown }).reason, `${label}: reason`).toBe("pipeline_mismatch");
+  expect(harness.recording.commands.length, `${label}: commits`).toBe(commandsBefore);
+  expect(fake.createCalls, `${label}: sessions`).toHaveLength(0);
+  expect(fake.runCalls, `${label}: workers`).toHaveLength(0);
+  expect(await fingerprint(harness.dirs.runRoot), `${label}: tree`).toBe(before);
 }
 
 async function prefixStageExecutionFailure(harness: Harness, executionIndex: number): Promise<void> {
@@ -1105,7 +1172,7 @@ async function prefixPlanner2PlanAccepted(harness: Harness): Promise<RunInputsSn
   return runInputs;
 }
 
-async function prefixReorderedReplanPlanAccepted(harness: Harness): Promise<void> {
+async function prefixReplanWithProposal(harness: Harness, proposal: unknown): Promise<void> {
   const runInputs = await prefixCreateRun(harness);
   const accepted = await prefixStageEntry(harness, runInputs, PROPOSAL_MULTI);
   await runAgentActivation(harness, runInputs, accepted, "dev_entry", 2, { commitTransition: false });
@@ -1132,13 +1199,17 @@ async function prefixReorderedReplanPlanAccepted(harness: Harness): Promise<void
   harness.recording = reopened;
   await runAgentActivation(harness, runInputs, [], "planner2", 3, {
     commitTransition: false,
-    outputs: { plan2: JSON.stringify(PROPOSAL_R2_REORDERED) },
+    outputs: { plan2: JSON.stringify(proposal) },
   });
   await acceptPipelineV2PlanningRunPlan({
     pipeline: harness.pipeline,
     runRoot: harness.dirs.runRoot,
     sink: harness.recording as never,
   });
+}
+
+async function prefixReorderedReplanPlanAccepted(harness: Harness): Promise<void> {
+  await prefixReplanWithProposal(harness, PROPOSAL_R2_REORDERED);
 }
 
 // --- the proof matrix -------------------------------------------------------
@@ -2702,5 +2773,185 @@ test("V13B-R1-D2: advanced lifecycle after the pending-replan planning execution
     } finally {
       await rm(harness.dirs.root, { recursive: true, force: true });
     }
+  }
+});
+
+
+// --- V13-B corrective R2: planning continuation integrity -------------------
+
+test("V13B-R2-D3-manual-position: accepted replan continuation refuses a corrupt old generation before mutation", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(true), "insp-r2-d3-manual-pos");
+  try {
+    await prefixReorderedReplanPlanAccepted(harness);
+    await mutateGenerationPosition(harness, 0, 2);
+    harness.recording = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    await expectContinuationBindingRefusal(harness, "manual accepted replan position", fake, () =>
+      resumePipelineV2RunAfterPlanningRunPlanHandoff({
+        pipeline: harness.pipeline,
+        runRoot: harness.dirs.runRoot,
+        sink: harness.recording as never,
+        runtime: fake.runtime,
+        control: NEUTRAL_CONTROL,
+        stageId: "stage-2",
+        initialBudget: 2,
+      }),
+    );
+    expect((await readDurableState(harness)).plan_revisions).toHaveLength(2);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R2-D3-manual-stage: accepted replan continuation refuses a foreign old stage id before mutation", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(true), "insp-r2-d3-manual-stage");
+  try {
+    await prefixReorderedReplanPlanAccepted(harness);
+    await mutateGenerationStageId(harness, 0, "stage-z");
+    harness.recording = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    await expectContinuationBindingRefusal(harness, "manual accepted replan stage id", fake, () =>
+      resumePipelineV2RunAfterPlanningRunPlanHandoff({
+        pipeline: harness.pipeline,
+        runRoot: harness.dirs.runRoot,
+        sink: harness.recording as never,
+        runtime: fake.runtime,
+        control: NEUTRAL_CONTROL,
+        stageId: "stage-2",
+        initialBudget: 2,
+      }),
+    );
+    expect((await readDurableState(harness)).plan_revisions).toHaveLength(2);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R2-D3-auto-position: automatic accepted replan continuation refuses a corrupt old generation", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(true), "insp-r2-d3-auto-pos");
+  try {
+    await prefixReorderedReplanPlanAccepted(harness);
+    await mutateGenerationPosition(harness, 0, 2);
+    harness.recording = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    await expectContinuationBindingRefusal(harness, "auto accepted replan position", fake, () =>
+      applyPipelineV2PlanReadyContinuation({
+        pipeline: harness.pipeline,
+        runRoot: harness.dirs.runRoot,
+        sink: harness.recording as never,
+        runtime: fake.runtime,
+        control: NEUTRAL_CONTROL,
+      }),
+    );
+    expect((await readDurableState(harness)).plan_revisions).toHaveLength(2);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R2-D3-auto-stage: automatic accepted replan continuation refuses a foreign old stage id", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(true), "insp-r2-d3-auto-stage");
+  try {
+    await prefixReorderedReplanPlanAccepted(harness);
+    await mutateGenerationStageId(harness, 0, "stage-z");
+    harness.recording = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    await expectContinuationBindingRefusal(harness, "auto accepted replan stage id", fake, () =>
+      applyPipelineV2PlanReadyContinuation({
+        pipeline: harness.pipeline,
+        runRoot: harness.dirs.runRoot,
+        sink: harness.recording as never,
+        runtime: fake.runtime,
+        control: NEUTRAL_CONTROL,
+      }),
+    );
+    expect((await readDurableState(harness)).plan_revisions).toHaveLength(2);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R2-D3-manual-preaccept: manual continuation refuses a corrupt open generation before plan acceptance", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(true), "insp-r2-d3-manual-pre");
+  try {
+    await prefixPlanner2Settled(harness);
+    await mutateGenerationPosition(harness, 0, 2);
+    harness.recording = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    await expectContinuationBindingRefusal(harness, "manual pre-accept position", fake, () =>
+      resumePipelineV2RunAfterPlanningRunPlanHandoff({
+        pipeline: harness.pipeline,
+        runRoot: harness.dirs.runRoot,
+        sink: harness.recording as never,
+        runtime: fake.runtime,
+        control: NEUTRAL_CONTROL,
+        stageId: "stage-1",
+        initialBudget: 2,
+      }),
+    );
+    expect((await readDurableState(harness)).plan_revisions.map((entry) => entry.revision)).toEqual([1]);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R2-D3-auto-preaccept: automatic continuation refuses a corrupt open generation before plan acceptance", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(true), "insp-r2-d3-auto-pre");
+  try {
+    await prefixPlanner2Settled(harness);
+    await mutateGenerationStageId(harness, 0, "stage-z");
+    harness.recording = await reopenHarness(harness);
+    const fake = fakeRuntime();
+    await expectContinuationBindingRefusal(harness, "auto pre-accept stage id", fake, () =>
+      applyPipelineV2PlanReadyContinuation({
+        pipeline: harness.pipeline,
+        runRoot: harness.dirs.runRoot,
+        sink: harness.recording as never,
+        runtime: fake.runtime,
+        control: NEUTRAL_CONTROL,
+      }),
+    );
+    expect((await readDurableState(harness)).plan_revisions.map((entry) => entry.revision)).toEqual([1]);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R2-D4: accepted replan missing the revised task is refused instead of plan_ready", async () => {
+  const harness = await setupHarness(PIPELINE_STAGE_TO_PLANNING, "insp-r2-d4-missing-task");
+  try {
+    await prefixReplanWithProposal(harness, PROPOSAL_R2_WITHOUT_REVISED_TASK);
+    const state = await readDurableState(harness);
+    expect(state.plan_revisions).toHaveLength(2);
+    await expectInspectBindingFailure(harness, "missing revised task", "run_state_invalid");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R2-D4: accepted replan with missing revise intent artifact is artifact_missing", async () => {
+  const harness = await setupHarness(PIPELINE_STAGE_TO_PLANNING, "insp-r2-d4-missing-intent");
+  try {
+    await prefixReorderedReplanPlanAccepted(harness);
+    await rm(join(harness.dirs.runRoot, "run-plan", "intents", "1.json"));
+    await expectInspectBindingFailure(harness, "missing revise intent", "artifact_missing");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R2-D4: accepted replan with the revised task moved to another stage remains plan_ready", async () => {
+  const harness = await setupHarness(PIPELINE_STAGE_TO_PLANNING, "insp-r2-d4-moved-task");
+  try {
+    await prefixReplanWithProposal(harness, PROPOSAL_R2_MOVED_REVISED_TASK);
+    const { before, after, outcome } = await inspectRun(harness);
+    expect(expectReport(outcome).boundary).toEqual({
+      kind: "plan_ready",
+      planningExecutionIndex: 3,
+      continuation: "resume_plan",
+    });
+    expect(before).toBe(after);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
   }
 });

@@ -1719,6 +1719,21 @@ function validateReplannedBoundary(
 }
 
 /**
+ * Reusable read-only validation of the exact replanned-generation boundary.
+ * It runs the single authoritative `validateReplannedBoundary` checks
+ * (including accepted plan chaining, revised-task membership in the compiled
+ * plan and the planning execution boundary) without dispatching anything.
+ */
+export function validatePipelineV2ReplannedBoundaryReadOnly(
+  state: PipelineV2RunState,
+  manifest: PipelineV2ReviseTaskIntentManifest,
+  intentSha256: string,
+  compiledPlan: CompiledPipelineV2RunPlan,
+): void {
+  validateReplannedBoundary(state, manifest, intentSha256, compiledPlan);
+}
+
+/**
  * The manifest shape of the provenance-backed prepared intent, read only
  * after the registry gate.
  */

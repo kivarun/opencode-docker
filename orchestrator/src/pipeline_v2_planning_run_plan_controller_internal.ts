@@ -74,6 +74,7 @@ import { compiledPipelineV2RunPlanStageFor } from "./pipeline_v2_run_plan_compil
 import { PipelineV2CompiledRunPlanError } from "./pipeline_v2_run_plan_compiled.ts";
 import type { CompiledPipelineV2RunPlan } from "./pipeline_v2_run_plan_compiled.ts";
 import type { PreparedPipelineV2RunPlanCandidate } from "./pipeline_v2_run_plan_candidate.ts";
+import { requireValidOpenStageGenerationBinding } from "./pipeline_v2_generation_binding_validation_internal.ts";
 
 export type PipelineV2PlanningRunPlanFailureReason = "invalid_options" | "invalid_result";
 
@@ -473,8 +474,15 @@ export async function acceptPipelineV2PlanningRunPlanInternal(
   const restored = await restorePlanningContext(pipeline, stateBefore, runRoot);
 
   // 5. The exact planning execution, with the restored context verified
-  //    defensively first.
+  //    defensively first. The existing open stage generation must bind its
+  //    authoritative accepted plan before any planning continuation can
+  //    mutate the run (including plan acceptance).
   verifyRestoredContext(restored, runRoot);
+  await requireValidOpenStageGenerationBinding({
+    pipeline,
+    state: restored.state,
+    runRoot,
+  });
   const executionRecord = restored.state.executions[restored.planning_execution_index - 1]!;
 
   // 6. The exact compiled planning role of the execution's state.

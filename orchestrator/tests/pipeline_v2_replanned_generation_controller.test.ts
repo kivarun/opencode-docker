@@ -2202,7 +2202,7 @@ describe("closePipelineV2ReplannedGeneration", () => {
   }, 15000);
 });
 
-test("33. the runtime export surfaces are exact (public two keys, internal two keys)", async () => {
+test("33. the runtime export surfaces are exact internal/public keys", async () => {
   const publicModule = await import("../src/pipeline_v2_replanned_generation_controller.ts");
   const internalModule = await import("../src/pipeline_v2_replanned_generation_controller_internal.ts");
   expect(Object.keys(publicModule).filter((key) => key !== "__esModule").sort()).toEqual([
@@ -2212,6 +2212,7 @@ test("33. the runtime export surfaces are exact (public two keys, internal two k
   expect(Object.keys(internalModule).filter((key) => key !== "__esModule").sort()).toEqual([
     "PipelineV2ReplannedGenerationControllerError",
     "closePipelineV2ReplannedGenerationInternal",
+    "validatePipelineV2ReplannedBoundaryReadOnly",
   ]);
 }, 15000);
 

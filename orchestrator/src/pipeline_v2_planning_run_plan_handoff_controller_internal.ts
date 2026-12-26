@@ -63,7 +63,9 @@ import {
 } from "./pipeline_v2_run_plan_compiled.ts";
 import type { ResolvedPipelineV2 } from "./pipeline_v2.ts";
 import type { PipelineV2RunCommand, PipelineV2RunState } from "./pipeline_v2_state.ts";
-import { isPipelineV2SafeId, isLowercaseSha256, isPositiveSafeInteger } from "./pipeline_v2_scalar.ts";
+import { isPipelineV2SafeId, isPositiveSafeInteger } from "./pipeline_v2_scalar.ts";
+import { verifyPipelineV2PendingReplanIntentWrapper } from "./pipeline_v2_pending_replan_intent_internal.ts";
+import { requireValidOpenStageGenerationBinding } from "./pipeline_v2_generation_binding_validation_internal.ts";
 import { deepFreezeValue } from "./pipeline_v2_freeze_internal.ts";
 
 /** The closed set of the controller's own failure reasons. */
@@ -281,14 +283,6 @@ interface DurablePlanRecord {
   readonly origin_execution: number;
 }
 
-interface DurableTaskRecord {
-  readonly task_id: string;
-  readonly revision: number;
-  readonly sha256: string;
-  readonly wait_index?: number;
-  readonly intent_sha256?: string;
-}
-
 /**
  * The verified durable view used between the downstream calls; built
  * from one authoritative snapshot read per phase, never from a hostile
@@ -423,24 +417,6 @@ function lastPlanRecordOf(state: PipelineV2RunState): DurablePlanRecord {
     throw handoffError("invalid_state", "the durable plan ledger is malformed", state);
   }
   return last as unknown as DurablePlanRecord;
-}
-
-function waitBoundTaskRecordOf(state: PipelineV2RunState, waitIndex: number): DurableTaskRecord {
-  const ledger = state.task_revisions as readonly unknown[];
-  if (!Array.isArray(ledger)) {
-    throw handoffError("invalid_state", "the durable task ledger is malformed", state);
-  }
-  const bound = ledger.filter(
-    (entry): entry is DurableTaskRecord => isRecord(entry) && (entry as Record<string, unknown>)["wait_index"] === waitIndex,
-  );
-  if (bound.length !== 1) {
-    throw handoffError(
-      "invalid_state",
-      "the durable run does not carry exactly one wait-bound task revision",
-      state,
-    );
-  }
-  return bound[0]!;
 }
 
 function lastExecutionOf(state: PipelineV2RunState): DurableExecutionRecord {
@@ -770,36 +746,11 @@ function verifyIntentWrapper(
   state: PipelineV2RunState,
   targetWait: DurableWaitRecord,
 ): VerifiedIntent {
-  if (!isRecord(wrapper)) {
-    throw handoffError("invalid_result", "the intent loader returned an unexpected shape", state);
+  const verified = verifyPipelineV2PendingReplanIntentWrapper(wrapper, state, targetWait);
+  if (!verified.ok) {
+    throw handoffError(verified.reason, verified.message, state);
   }
-  expectExactKeys(wrapper, ["intent", "intent_path"], "the intent loader wrapper", state);
-  if (typeof wrapper["intent_path"] !== "string") {
-    throw handoffError("invalid_result", "the intent loader wrapper is malformed", state);
-  }
-  const intent = wrapper["intent"];
-  if (!isRecord(intent) || !isRecord(intent["manifest"]) || intent["manifest"]["kind"] !== "revise_task_intent") {
-    throw handoffError("invalid_result", "the loaded intent is not a prepared revise_task intent", state);
-  }
-  const digest = intent["sha256"];
-  if (typeof digest !== "string" || !isLowercaseSha256(digest)) {
-    throw handoffError("invalid_result", "the loaded intent is not a prepared revise_task intent", state);
-  }
-  const manifest = intent["manifest"] as Record<string, unknown>;
-  if (manifest["run_id"] !== state.run_id || manifest["wait_index"] !== targetWait.index) {
-    throw handoffError("invalid_state", "the loaded intent does not bind to the durable run and wait", state);
-  }
-  if (intent["sha256"] !== targetWait.intent?.intent_sha256) {
-    throw handoffError("invalid_state", "the loaded intent does not match the accepted durable intent", state);
-  }
-  const taskRecord = waitBoundTaskRecordOf(state, targetWait.index);
-  if (
-    manifest["task_id"] !== taskRecord.task_id ||
-    manifest["new_task_revision_sha256"] !== taskRecord.sha256
-  ) {
-    throw handoffError("invalid_state", "the loaded intent does not bind to the accepted task revision", state);
-  }
-  return { intent, digest };
+  return { intent: verified.intent, digest: verified.digest };
 }
 
 interface VerifiedAcceptance {
@@ -1403,6 +1354,11 @@ export async function applyPipelineV2PlanningRunPlanHandoffWithIo(
       state: initialSnapshot,
     });
     const restoredPlan = verifyRestoreResult(compiledStageFor, restored, initialSnapshot);
+    await requireValidOpenStageGenerationBinding({
+      pipeline: pipeline as ResolvedPipelineV2,
+      state: initialSnapshot,
+      runRoot,
+    });
     const compiledStage = resolveCallerStage(compiledStageFor, restoredPlan, stageId);
     const stage = await ensureStageIteration({
       compiledPlan: restoredPlan as never,
@@ -1506,6 +1462,11 @@ export async function applyPipelineV2PlanningRunPlanHandoffWithIo(
     state: initialSnapshot,
   });
   const restoredPlan = verifyRestoreResult(compiledStageFor, restored, initialSnapshot);
+  await requireValidOpenStageGenerationBinding({
+    pipeline: pipeline as ResolvedPipelineV2,
+    state: initialSnapshot,
+    runRoot,
+  });
   const verifiedTargetWait = targetWait;
   const intentWrapper = await loadWaitIntent(runRoot, verifiedTargetWait.index);
   if (intentWrapper === null) {

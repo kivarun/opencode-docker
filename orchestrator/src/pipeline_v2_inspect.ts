@@ -27,6 +27,7 @@ import {
 import { deepFreezeValue } from "./pipeline_v2_freeze_internal.ts";
 import {
   validateOpenStageGenerationBinding,
+  validatePendingReplanConsistencyReadOnly,
   type PipelineV2GenerationBindingFailureReason,
 } from "./pipeline_v2_generation_binding_validation_internal.ts";
 
@@ -732,5 +733,14 @@ async function classifyInspectBoundary(
     return boundary;
   }
   const bindingFailure = await validateOpenStageGenerationBinding({ pipeline, state, runRoot });
-  return bindingFailure === null ? boundary : mapGenerationBindingFailure(bindingFailure);
+  if (bindingFailure !== null) {
+    return mapGenerationBindingFailure(bindingFailure);
+  }
+  if (boundary.kind === "plan_ready") {
+    const pendingFailure = await validatePendingReplanConsistencyReadOnly({ pipeline, state, runRoot });
+    if (pendingFailure !== null) {
+      return pendingFailure;
+    }
+  }
+  return boundary;
 }
