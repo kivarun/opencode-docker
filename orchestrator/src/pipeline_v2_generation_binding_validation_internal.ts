@@ -297,6 +297,15 @@ export async function validatePendingReplanConsistencyReadOnly(
   if (!Array.isArray(ledger) || ledger.length < 2) {
     return null;
   }
+  const latestPlanRecord = ledger[ledger.length - 1];
+  const currentPlanningExecution = state.executions[state.executions.length - 1];
+  if (
+    latestPlanRecord === undefined ||
+    currentPlanningExecution === undefined ||
+    latestPlanRecord.origin_execution !== currentPlanningExecution.index
+  ) {
+    return null;
+  }
   const lastWait = state.waits[state.waits.length - 1];
   if (lastWait === undefined || lastWait.response?.action_id !== "revise_task") {
     return null;

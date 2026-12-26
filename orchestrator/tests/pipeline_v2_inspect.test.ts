@@ -526,6 +526,19 @@ const PROPOSAL_R2_MOVED_REVISED_TASK = {
   new_tasks: [],
 };
 
+const PROPOSAL_THIRD_WITHOUT_REVISED_TASK = {
+  schema_version: 1,
+  kind: "run_plan_proposal",
+  stages: [
+    {
+      id: "stage-1",
+      template: "development",
+      tasks: [{ id: "task-b", depends_on: [] }],
+    },
+  ],
+  new_tasks: [{ id: "task-b", body: "Body B" }],
+};
+
 const FACTS_ALPHA = JSON.stringify({ f1: true, f2: false });
 const FACTS_BETA = JSON.stringify({ f1: false, f2: true });
 
@@ -708,7 +721,10 @@ interface FakeRuntimeHandle {
   cleanupCalls: Array<{ execution: string; tool: string }>;
 }
 
-function fakeRuntime(cleanup: { failExecution?: boolean; failTool?: boolean } = {}): FakeRuntimeHandle {
+function fakeRuntime(
+  cleanup: { failExecution?: boolean; failTool?: boolean } = {},
+  idOffset = 0,
+): FakeRuntimeHandle {
   const createCalls: FakeRuntimeHandle["createCalls"] = [];
   const runCalls: string[] = [];
   const cleanupCalls: FakeRuntimeHandle["cleanupCalls"] = [];
@@ -716,7 +732,7 @@ function fakeRuntime(cleanup: { failExecution?: boolean; failTool?: boolean } = 
   const make = (stateId: string, kind: "execution" | "tool"): FakeSession => {
     n += 1;
     return {
-      sessionId: `fake-${n}`,
+      sessionId: `fake-${idOffset + n}`,
       runAgent: async () => {
         runCalls.push(stateId);
         return { status: "completed" as const };
@@ -1210,6 +1226,48 @@ async function prefixReplanWithProposal(harness: Harness, proposal: unknown): Pr
 
 async function prefixReorderedReplanPlanAccepted(harness: Harness): Promise<void> {
   await prefixReplanWithProposal(harness, PROPOSAL_R2_REORDERED);
+}
+
+async function prefixSecondCyclePlanningSettled(
+  harness: Harness,
+  mode: "manual" | "automatic",
+  plan3Proposal: unknown = PROPOSAL_REPLAN_POINTER,
+): Promise<RunInputsSnapshot> {
+  const runInputs = await prefixPlanner2PlanAccepted(harness);
+  const fake = fakeRuntime();
+  const options = {
+    pipeline: harness.pipeline,
+    runRoot: harness.dirs.runRoot,
+    sink: harness.recording as never,
+    runtime: fake.runtime,
+    control: NEUTRAL_CONTROL,
+  };
+  const continued = mode === "manual"
+    ? await resumePipelineV2RunAfterPlanningRunPlanHandoff({
+        ...options,
+        stageId: "stage-1",
+        initialBudget: 2,
+      })
+    : await applyPipelineV2PlanReadyContinuation(options);
+  if (continued.ok || !("waiting" in continued) || continued.waiting !== true) {
+    throw new Error(`expected wait 2 after ${mode} continuation, got ${JSON.stringify(continued)}`);
+  }
+  const reopened = await reopenHarness(harness);
+  await applyPipelineV2ReviseTaskIntervention({
+    pipeline: harness.pipeline,
+    runRoot: harness.dirs.runRoot,
+    sink: reopened as never,
+    runId: RUN_ID,
+    waitIndex: 2,
+    taskId: "task-a",
+    taskBody: "Body A second revision",
+  });
+  harness.recording = reopened;
+  await runAgentActivation(harness, runInputs, [], "planner2", 5, {
+    commitTransition: false,
+    outputs: { plan2: JSON.stringify(plan3Proposal) },
+  });
+  return runInputs;
 }
 
 // --- the proof matrix -------------------------------------------------------
@@ -2951,6 +3009,158 @@ test("V13B-R2-D4: accepted replan with the revised task moved to another stage r
       continuation: "resume_plan",
     });
     expect(before).toBe(after);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+
+// --- V13-B corrective R3: repeated replan inspect regression ----------------
+
+test("V13B-R3-D5-manual: second revise cycle before plan 3 acceptance reports plan_ready and continues to wait 3", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(false), "insp-r3-d5-manual");
+  try {
+    await prefixSecondCyclePlanningSettled(harness, "manual");
+    const state = await readDurableState(harness);
+    expect(state.plan_revisions.map((entry) => [entry.revision, entry.origin_execution])).toEqual([
+      [1, 1],
+      [2, 3],
+    ]);
+    const inspected = await inspectRun(harness);
+    expect(expectReport(inspected.outcome).boundary).toEqual({
+      kind: "plan_ready",
+      planningExecutionIndex: 5,
+      continuation: "resume_plan",
+    });
+    expect(inspected.before).toBe(inspected.after);
+
+    const fake = fakeRuntime({}, 100);
+    const continued = await resumePipelineV2RunAfterPlanningRunPlanHandoff({
+      pipeline: harness.pipeline,
+      runRoot: harness.dirs.runRoot,
+      sink: harness.recording as never,
+      runtime: fake.runtime,
+      control: NEUTRAL_CONTROL,
+      stageId: "stage-1",
+      initialBudget: 2,
+    });
+    if (continued.ok || !("waiting" in continued) || continued.waiting !== true) {
+      throw new Error(`expected wait 3 after manual continuation, got ${JSON.stringify(continued)}`);
+    }
+    const after = await readDurableState(harness);
+    expect(after.status).toBe("waiting");
+    expect(after.waits).toHaveLength(3);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R3-D5-auto: automatic second revise cycle before plan 3 acceptance reports plan_ready and continues to wait 3", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(true), "insp-r3-d5-auto");
+  try {
+    await prefixSecondCyclePlanningSettled(harness, "automatic");
+    const inspected = await inspectRun(harness);
+    expect(expectReport(inspected.outcome).boundary).toEqual({
+      kind: "plan_ready",
+      planningExecutionIndex: 5,
+      continuation: "resume",
+    });
+    expect(inspected.before).toBe(inspected.after);
+
+    const fake = fakeRuntime({}, 100);
+    const continued = await applyPipelineV2PlanReadyContinuation({
+      pipeline: harness.pipeline,
+      runRoot: harness.dirs.runRoot,
+      sink: harness.recording as never,
+      runtime: fake.runtime,
+      control: NEUTRAL_CONTROL,
+    });
+    if (continued.ok || !("waiting" in continued) || continued.waiting !== true) {
+      throw new Error(`expected wait 3 after automatic continuation, got ${JSON.stringify(continued)}`);
+    }
+    const after = await readDurableState(harness);
+    expect(after.status).toBe("waiting");
+    expect(after.waits).toHaveLength(3);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R3-D5-accepted: after plan 3 acceptance the valid state remains plan_ready", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(false), "insp-r3-d5-accepted");
+  try {
+    await prefixSecondCyclePlanningSettled(harness, "manual");
+    await acceptPipelineV2PlanningRunPlan({
+      pipeline: harness.pipeline,
+      runRoot: harness.dirs.runRoot,
+      sink: harness.recording as never,
+    });
+    const state = await readDurableState(harness);
+    expect(state.plan_revisions.map((entry) => [entry.revision, entry.origin_execution])).toEqual([
+      [1, 1],
+      [2, 3],
+      [3, 5],
+    ]);
+    const inspected = await inspectRun(harness);
+    expect(expectReport(inspected.outcome).boundary).toEqual({
+      kind: "plan_ready",
+      planningExecutionIndex: 5,
+      continuation: "resume_plan",
+    });
+    expect(inspected.before).toBe(inspected.after);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R3-D5-intent: missing wait-2 intent after plan 3 acceptance refuses artifact_missing", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(false), "insp-r3-d5-intent");
+  try {
+    await prefixSecondCyclePlanningSettled(harness, "manual");
+    await acceptPipelineV2PlanningRunPlan({
+      pipeline: harness.pipeline,
+      runRoot: harness.dirs.runRoot,
+      sink: harness.recording as never,
+    });
+    await rm(join(harness.dirs.runRoot, "run-plan", "intents", "2.json"));
+    await expectInspectBindingFailure(harness, "missing wait-2 intent", "artifact_missing");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R3-D5-task: missing revised task in accepted plan 3 refuses run_state_invalid", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(false), "insp-r3-d5-task");
+  try {
+    await prefixSecondCyclePlanningSettled(harness, "manual", PROPOSAL_THIRD_WITHOUT_REVISED_TASK);
+    await acceptPipelineV2PlanningRunPlan({
+      pipeline: harness.pipeline,
+      runRoot: harness.dirs.runRoot,
+      sink: harness.recording as never,
+    });
+    await expectInspectBindingFailure(harness, "missing revised task in plan 3", "run_state_invalid");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R3-D5-binding-position: corrupt open generation before plan 3 acceptance still refuses pipeline_mismatch", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(false), "insp-r3-d5-bind-pos");
+  try {
+    await prefixSecondCyclePlanningSettled(harness, "manual");
+    await mutateGenerationPosition(harness, 1, 2);
+    await expectInspectBindingFailure(harness, "second-cycle corrupt position");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-R3-D5-binding-stage: corrupt open generation stage id before plan 3 acceptance still refuses pipeline_mismatch", async () => {
+  const harness = await setupHarness(stageToPlanningCycleYaml(true), "insp-r3-d5-bind-stage");
+  try {
+    await prefixSecondCyclePlanningSettled(harness, "automatic");
+    await mutateGenerationStageId(harness, 1, "stage-z");
+    await expectInspectBindingFailure(harness, "second-cycle corrupt stage id");
   } finally {
     await rm(harness.dirs.root, { recursive: true, force: true });
   }
