@@ -272,6 +272,7 @@ function requireTaskRecord(
 export async function restorePipelineV2AcceptedRunPlanInternal(
   options: unknown,
   ops: PipelineV2RunPlanRestoreOps,
+  planSelection: "last" | "previous" = "last",
 ): Promise<RestoredPipelineV2AcceptedRunPlan> {
   // Capture boundary: the options shape, every options field, the ops
   // record shape and both ops methods are read exactly once, all before
@@ -353,8 +354,10 @@ export async function restorePipelineV2AcceptedRunPlanInternal(
       validated,
     );
   }
-  // The accepted plan ledger: exactly the last durable record is the
-  // authoritative plan revision; the filesystem never selects it.
+  // The accepted plan ledger selects the authoritative record: normally
+  // the last durable plan revision; the narrow previous-plan selection is
+  // used only to validate the pending-replan generation bound to its
+  // immediate predecessor. The filesystem never selects the revision.
   if (validated.plan_revisions.length === 0) {
     throw new PipelineV2RunPlanRestoreError(
       "invalid_state",
@@ -362,7 +365,17 @@ export async function restorePipelineV2AcceptedRunPlanInternal(
       validated,
     );
   }
-  const currentPlanRecord = validated.plan_revisions[validated.plan_revisions.length - 1]!;
+  const planPosition = planSelection === "previous"
+    ? validated.plan_revisions.length - 2
+    : validated.plan_revisions.length - 1;
+  if (planPosition < 0) {
+    throw new PipelineV2RunPlanRestoreError(
+      "invalid_state",
+      "the durable run state records no preceding accepted plan revision",
+      validated,
+    );
+  }
+  const currentPlanRecord = validated.plan_revisions[planPosition]!;
 
   // Fixed sequential read order; no parallel batch loads.
   // 1. the current plan manifest at the exact durable revision.

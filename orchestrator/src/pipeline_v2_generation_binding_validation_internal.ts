@@ -1,23 +1,29 @@
 /**
- * Shared read-only validator of the open stage generation's binding to the
- * accepted plan revision. It is consumed by the production resume preflight
- * and by the public inspect projection; the single binding predicate remains
- * `compiledStageForGenerationBinding`.
+ * Shared read-only validator of the open stage generation's binding to its
+ * authoritative accepted plan revision. It is consumed by the production
+ * resume preflight and by the public inspect projection; the single binding
+ * predicate remains `compiledStageForGenerationBinding`.
  *
  * Only the current open stage generation is checked. Runs without an open
  * generation never touch the run-plan store. The pending-replan window
  * (a newly accepted plan revision whose previous generation is still open)
- * keeps the old generation bound to the immediately preceding accepted plan;
- * it is not compared with the latest plan and is closed by the existing
- * replanned-generation controller.
+ * keeps the old generation bound to the immediately preceding accepted plan
+ * revision; that previous plan is restored through the same internal
+ * accepted-plan restoration machinery and the generation is validated
+ * against it — never against the latest plan.
  */
 import type { ResolvedPipelineV2 } from "./pipeline_v2.ts";
 import { compiledStageForGenerationBinding } from "./pipeline_v2_generation_binding_internal.ts";
+import type { CompiledPipelineV2RunPlan } from "./pipeline_v2_run_plan_compiled.ts";
 import { PipelineV2RunPlanManifestError } from "./pipeline_v2_run_plan_manifests.ts";
 import {
   PipelineV2RunPlanRestoreError,
   restorePipelineV2AcceptedRunPlan,
 } from "./pipeline_v2_run_plan_restore.ts";
+import {
+  productionRunPlanRestoreOps,
+  restorePipelineV2AcceptedRunPlanInternal,
+} from "./pipeline_v2_run_plan_restore_internal.ts";
 import { PipelineV2RunPlanStoreError } from "./pipeline_v2_run_plan_store.ts";
 import type { PipelineV2RunState } from "./pipeline_v2_state.ts";
 
@@ -36,15 +42,82 @@ export interface ValidateOpenStageGenerationBindingOptions {
 
 type OpenGeneration = PipelineV2RunState["generations"][number];
 
-function isPendingReplannedPreviousPlanGeneration(
+type RestoredBindingPlan =
+  | { readonly ok: true; readonly compiled_plan: CompiledPipelineV2RunPlan }
+  | { readonly ok: false; readonly reason: PipelineV2GenerationBindingFailureReason };
+
+function mapRestoreFailure(cause: unknown): PipelineV2GenerationBindingFailureReason {
+  if (cause instanceof PipelineV2RunPlanRestoreError) {
+    switch (cause.reason) {
+      case "artifact_missing":
+        return "artifact_missing";
+      case "artifact_mismatch":
+        return "artifact_modified";
+      case "pipeline_mismatch":
+        return "pipeline_mismatch";
+      case "invalid_state":
+        return "invalid_state";
+      case "invalid_options":
+        return "internal_error";
+    }
+  }
+  if (cause instanceof PipelineV2RunPlanStoreError) {
+    return cause.reason === "io_failure" ? "internal_error" : "artifact_modified";
+  }
+  if (cause instanceof PipelineV2RunPlanManifestError) {
+    return "artifact_modified";
+  }
+  return "internal_error";
+}
+
+async function restorePlanForBinding(
+  pipeline: ResolvedPipelineV2,
+  state: PipelineV2RunState,
+  runRoot: string,
+  selection: "last" | "previous",
+): Promise<RestoredBindingPlan> {
+  try {
+    const restored = selection === "last"
+      ? await restorePipelineV2AcceptedRunPlan({ pipeline, runRoot, state })
+      : await restorePipelineV2AcceptedRunPlanInternal(
+          { pipeline, runRoot, state },
+          productionRunPlanRestoreOps,
+          "previous",
+        );
+    return { ok: true, compiled_plan: restored.compiled_plan };
+  } catch (cause) {
+    return { ok: false, reason: mapRestoreFailure(cause) };
+  }
+}
+
+/**
+ * The exact pending-replan lifecycle of `validateReplannedBoundary`: a new
+ * plan revision is accepted while the previous plan's generation remains
+ * the last open generation, its last iteration is closed through the exact
+ * `replanned` wait, and the settled-but-unbound planning execution on the
+ * declared revise target is still on the cursor at the wait boundary. Any
+ * transition, new execution, later wait, terminal/publication/failure, or
+ * missing revise proof is not this boundary and must not receive the
+ * previous-plan exception.
+ */
+function isLegitimatePendingReplannedBoundary(
   state: PipelineV2RunState,
   open: OpenGeneration,
 ): boolean {
+  if (state.status !== "active" || state.phase !== "running") {
+    return false;
+  }
+  if (state.terminal !== undefined || state.run_outputs !== undefined || state.failure !== undefined) {
+    return false;
+  }
   if (state.generations[state.generations.length - 1] !== open) {
     return false;
   }
+  if (open.closed !== undefined || open.open_iteration !== undefined) {
+    return false;
+  }
   const ledger = state.plan_revisions;
-  if (ledger.length < 2) {
+  if (!Array.isArray(ledger) || ledger.length < 2) {
     return false;
   }
   const latest = ledger[ledger.length - 1];
@@ -52,14 +125,81 @@ function isPendingReplannedPreviousPlanGeneration(
   if (latest === undefined || previous === undefined) {
     return false;
   }
-  return (
-    latest.revision === ledger.length &&
-    latest.revision > 1 &&
-    previous.revision === latest.revision - 1 &&
-    latest.previous_sha256 === previous.sha256 &&
-    open.plan_sha256 === previous.sha256 &&
-    open.plan_sha256 !== latest.sha256
-  );
+  if (
+    latest.revision !== ledger.length ||
+    latest.revision <= 1 ||
+    previous.revision !== latest.revision - 1 ||
+    latest.previous_sha256 !== previous.sha256 ||
+    open.plan_sha256 !== previous.sha256 ||
+    open.plan_sha256 === latest.sha256
+  ) {
+    return false;
+  }
+  const waits = state.waits;
+  const lastWait = waits[waits.length - 1];
+  if (lastWait === undefined || lastWait.response?.action_id !== "revise_task") {
+    return false;
+  }
+  if (lastWait.intent === undefined) {
+    return false;
+  }
+  if (lastWait.transition_count !== state.cursor.transition_count) {
+    return false;
+  }
+  if (state.cursor.transition_count !== state.transitions.length) {
+    return false;
+  }
+  if (state.executions.length !== state.transitions.length + 1) {
+    return false;
+  }
+  const lastExecution = state.executions[state.executions.length - 1];
+  if (lastExecution === undefined) {
+    return false;
+  }
+  if (lastExecution.index !== state.executions.length) {
+    return false;
+  }
+  if (lastExecution.index - 1 !== state.transitions.length) {
+    return false;
+  }
+  if (lastExecution.index !== latest.origin_execution) {
+    return false;
+  }
+  if (lastExecution.state_id !== state.cursor.current_state) {
+    return false;
+  }
+  if (
+    lastExecution.type !== "agent" ||
+    lastExecution.execution_role !== "planning" ||
+    lastExecution.phase !== "cleanup_completed" ||
+    lastExecution.iteration_index !== undefined
+  ) {
+    return false;
+  }
+  const reviseActions = lastWait.actions.filter((action) => action.id === "revise_task");
+  if (reviseActions.length !== 1 || reviseActions[0]?.to !== lastExecution.state_id) {
+    return false;
+  }
+  const iterations = open.iterations;
+  const lastIteration = iterations[iterations.length - 1];
+  const closed = lastIteration?.closed;
+  if (
+    closed === undefined ||
+    closed.by !== "replanned" ||
+    closed.wait_index !== lastWait.index ||
+    closed.closed_transition_count !== lastWait.transition_count
+  ) {
+    return false;
+  }
+  const waitBoundTasks = state.task_revisions.filter((entry) => entry.wait_index === lastWait.index);
+  if (waitBoundTasks.length !== 1) {
+    return false;
+  }
+  const task = waitBoundTasks[0];
+  if (task === undefined || task.revision <= 1) {
+    return false;
+  }
+  return task.intent_sha256 === lastWait.intent.intent_sha256;
 }
 
 export async function validateOpenStageGenerationBinding(
@@ -73,38 +213,22 @@ export async function validateOpenStageGenerationBinding(
     return null;
   }
 
-  let restored: Awaited<ReturnType<typeof restorePipelineV2AcceptedRunPlan>>;
-  try {
-    restored = await restorePipelineV2AcceptedRunPlan({ pipeline, runRoot, state });
-  } catch (cause) {
-    if (cause instanceof PipelineV2RunPlanRestoreError) {
-      switch (cause.reason) {
-        case "artifact_missing":
-          return "artifact_missing";
-        case "artifact_mismatch":
-          return "artifact_modified";
-        case "pipeline_mismatch":
-          return "pipeline_mismatch";
-        case "invalid_state":
-          return "invalid_state";
-        case "invalid_options":
-          return "internal_error";
-      }
-    }
-    if (cause instanceof PipelineV2RunPlanStoreError) {
-      return cause.reason === "io_failure" ? "internal_error" : "artifact_modified";
-    }
-    if (cause instanceof PipelineV2RunPlanManifestError) {
-      return "artifact_modified";
-    }
-    return "internal_error";
+  const latest = await restorePlanForBinding(pipeline, state, runRoot, "last");
+  if (!latest.ok) {
+    return latest.reason;
+  }
+  if (compiledStageForGenerationBinding(latest.compiled_plan, open) !== null) {
+    return null;
+  }
+  if (!isLegitimatePendingReplannedBoundary(state, open)) {
+    return "pipeline_mismatch";
   }
 
-  if (compiledStageForGenerationBinding(restored.compiled_plan, open) !== null) {
-    return null;
+  const previous = await restorePlanForBinding(pipeline, state, runRoot, "previous");
+  if (!previous.ok) {
+    return previous.reason;
   }
-  if (isPendingReplannedPreviousPlanGeneration(state, open)) {
-    return null;
-  }
-  return "pipeline_mismatch";
+  return compiledStageForGenerationBinding(previous.compiled_plan, open) === null
+    ? "pipeline_mismatch"
+    : null;
 }
