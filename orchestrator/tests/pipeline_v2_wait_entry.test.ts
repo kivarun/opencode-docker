@@ -1595,11 +1595,12 @@ test("source restrictions: no new machinery, the sentinel stays private, no wait
   expect(coordinator).not.toContain("publishPipelineV2WaitRequest");
   expect(coordinator).not.toContain("preparePipelineV2WaitRequest");
   // the single accepted-plan restore owner is imported once and used by the
-  // pre-execution generation-binding check and the wait derivation; the
-  // planning-acceptance restore is likewise a single import/call — no second
-  // restore mechanism
-  expect(coordinator.match(/await restorePipelineV2AcceptedRunPlan\(/g)).toHaveLength(2);
-  expect(coordinator.match(/restorePipelineV2AcceptedRunPlan/g)).toHaveLength(4);
+  // wait derivation; the pre-execution generation-binding validation lives in
+  // the one shared read-only validator, and the planning-acceptance restore is
+  // likewise a single import/call — no second restore mechanism
+  expect(coordinator.match(/await restorePipelineV2AcceptedRunPlan\(/g)).toHaveLength(1);
+  expect(coordinator.match(/restorePipelineV2AcceptedRunPlan/g)).toHaveLength(2);
+  expect(coordinator).toContain('from "./pipeline_v2_generation_binding_validation_internal.ts"');
   expect(coordinator.match(/await restorePipelineV2PlanningAcceptanceContext\(/g)).toHaveLength(1);
   expect(coordinator.match(/import \{ restorePipelineV2PlanningAcceptanceContext \}/g)).toHaveLength(1);
   // no new failure reason: the state vocabulary is untouched

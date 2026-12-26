@@ -447,6 +447,28 @@ const PROPOSAL_R1 = {
   new_tasks: [{ id: "task-a", body: "Body A" }],
 };
 
+const PROPOSAL_MULTI = {
+  schema_version: 1,
+  kind: "run_plan_proposal",
+  stages: [
+    { id: "stage-1", template: "development", tasks: [{ id: "task-a", depends_on: [] }] },
+    { id: "stage-2", template: "development", tasks: [{ id: "task-b", depends_on: [] }] },
+    { id: "stage-3", template: "development", tasks: [{ id: "task-c", depends_on: [] }] },
+  ],
+  new_tasks: [
+    { id: "task-a", body: "Body A" },
+    { id: "task-b", body: "Body B" },
+    { id: "task-c", body: "Body C" },
+  ],
+};
+
+const PROPOSAL_REPLAN_POINTER = {
+  schema_version: 1,
+  kind: "run_plan_proposal",
+  stages: [{ id: "stage-1", template: "development", tasks: [{ id: "task-a", depends_on: [] }] }],
+  new_tasks: [],
+};
+
 const FACTS_ALPHA = JSON.stringify({ f1: true, f2: false });
 const FACTS_BETA = JSON.stringify({ f1: false, f2: true });
 
@@ -889,10 +911,11 @@ async function runDecisionActivation(
 async function prefixStageEntry(
   harness: Harness,
   runInputs: RunInputsSnapshot,
+  proposal: unknown = PROPOSAL_R1,
 ): Promise<AcceptedStateOutput[]> {
   const accepted = await runAgentActivation(harness, runInputs, [], "architect", 1, {
     commitTransition: false,
-    outputs: { plan: JSON.stringify(PROPOSAL_R1) },
+    outputs: { plan: JSON.stringify(proposal) },
   });
   await acceptPipelineV2PlanningRunPlan({ pipeline: harness.pipeline, runRoot: harness.dirs.runRoot, sink: harness.recording as never });
   const restored = await restorePipelineV2AcceptedRunPlan({
@@ -930,6 +953,124 @@ async function prefixWaiting(harness: Harness): Promise<RunInputsSnapshot> {
   if (result.ok || !("waiting" in result) || result.waiting !== true) {
     throw new Error(`expected the waiting suspension, got ${JSON.stringify(result)}`);
   }
+  return runInputs;
+}
+
+async function mutateGenerationPosition(
+  harness: Harness,
+  generationIndex: number,
+  position: number,
+): Promise<void> {
+  const statePath = join(harness.dirs.runRoot, "state.json");
+  const raw = JSON.parse(await readFile(statePath, "utf8")) as {
+    generations?: Array<Record<string, unknown>>;
+  };
+  const generation = raw.generations?.[generationIndex];
+  if (generation === undefined) throw new Error("expected a generation record to mutate");
+  generation["stage_position"] = position;
+  await writeFile(statePath, JSON.stringify(raw));
+}
+
+async function expectInspectBindingFailure(
+  harness: Harness,
+  label: string,
+  reason: "pipeline_mismatch" | "artifact_missing" | "artifact_modified" = "pipeline_mismatch",
+): Promise<void> {
+  const { before, after, outcome } = await inspectRun(harness);
+  expect(outcome.ok, label).toBe(false);
+  expectFailure(outcome, reason, { runRoot: harness.dirs.runRoot });
+  expect(after, label).toBe(before);
+}
+
+async function prefixStageExecutionFailure(harness: Harness, executionIndex: number): Promise<void> {
+  await harness.recording.dispatch({
+    kind: "start_agent_execution",
+    stateId: "dev_entry",
+    profile: "coder",
+    ...startRoleArgs(harness.pipeline, "dev_entry", harness.recording.snapshot),
+  } as never);
+  for (const command of [
+    { kind: "agent_data_prepared" },
+    { kind: "agent_execution_session_created", sessionId: `exec-${executionIndex}` },
+    { kind: "agent_tool_session_created", sessionId: `tool-${executionIndex}` },
+    { kind: "agent_running" },
+    {
+      kind: "agent_failed",
+      reason: "worker_failed",
+      sessionCleanup: { execution: "completed", tool: "completed" },
+      workerLog: { status: "unavailable" },
+    },
+  ]) {
+    await harness.recording.dispatch(command as never);
+  }
+}
+
+async function prefixStageFinalizedFailure(harness: Harness): Promise<void> {
+  const runInputs = await prefixCreateRun(harness);
+  await prefixStageEntry(harness, runInputs);
+  await prefixStageExecutionFailure(harness, 2);
+  const reopened = await reopenHarness(harness);
+  const result = await resumePipelineV2Run({
+    pipeline: harness.pipeline,
+    runId: RUN_ID,
+    runRoot: harness.dirs.runRoot,
+    sink: reopened as never,
+    runtime: fakeRuntime().runtime,
+  }, NEUTRAL_CONTROL);
+  if (result.ok) {
+    throw new Error(`expected the failed-run finalization, got ${JSON.stringify(result)}`);
+  }
+  expect((await readDurableState(harness)).status).toBe("failed");
+}
+
+async function prefixStageSucceeded(harness: Harness): Promise<void> {
+  const runInputs = await prefixCreateRun(harness);
+  const accepted = await prefixStageEntry(harness, runInputs);
+  await runAgentActivation(harness, runInputs, accepted, "dev_entry", 2);
+  await harness.recording.dispatch({
+    kind: "terminal_reached",
+    terminalStateId: "done",
+    terminalResult: "success",
+  } as never);
+  const published = await collectRunOutputs(harness.pipeline, runInputs, accepted);
+  await harness.recording.dispatch({
+    kind: "run_outputs_published",
+    outputs: published.outputs.map((entry) =>
+      entry.present
+        ? { id: entry.id, type: entry.type, required: entry.required, present: true, digest: entry.digest }
+        : { id: entry.id, type: entry.type, required: entry.required, present: false },
+    ),
+  } as never);
+  await harness.recording.dispatch({ kind: "run_succeeded" } as never);
+}
+
+async function prefixPlanner2Settled(harness: Harness): Promise<RunInputsSnapshot> {
+  const runInputs = await prefixWaiting(harness);
+  const reopened = await reopenHarness(harness);
+  await applyPipelineV2ReviseTaskIntervention({
+    pipeline: harness.pipeline,
+    runRoot: harness.dirs.runRoot,
+    sink: reopened as never,
+    runId: RUN_ID,
+    waitIndex: 1,
+    taskId: "task-a",
+    taskBody: "Body A revised",
+  });
+  harness.recording = reopened;
+  await runAgentActivation(harness, runInputs, [], "planner2", 3, {
+    commitTransition: false,
+    outputs: { plan2: JSON.stringify(PROPOSAL_REPLAN_POINTER) },
+  });
+  return runInputs;
+}
+
+async function prefixPlanner2PlanAccepted(harness: Harness): Promise<RunInputsSnapshot> {
+  const runInputs = await prefixPlanner2Settled(harness);
+  await acceptPipelineV2PlanningRunPlan({
+    pipeline: harness.pipeline,
+    runRoot: harness.dirs.runRoot,
+    sink: harness.recording as never,
+  });
   return runInputs;
 }
 
@@ -2071,6 +2212,294 @@ test("W7: a finalized succeeded run verifies its log artifacts read-only before 
     const missing = await inspectRun(harness);
     expectFailure(missing.outcome, "artifact_missing", { runRoot: harness.dirs.runRoot });
     expect(missing.before).toBe(missing.after);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+
+// --- V13-B read-only generation-binding integrity ---------------------------
+
+test("V13B-single: single-stage out-of-range generation position is pipeline_mismatch on inspect", async () => {
+  const harness = await setupHarness(stageToDoneYaml(false), "insp-v13b-single");
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await prefixStageEntry(harness, runInputs);
+    await mutateGenerationPosition(harness, 0, 2);
+    await expectInspectBindingFailure(harness, "single-stage out-of-range position");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-multi: existing foreign generation position is pipeline_mismatch on inspect", async () => {
+  const harness = await setupHarness(PIPELINE_STAGE_TO_PLANNING, "insp-v13b-multi");
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await prefixStageEntry(harness, runInputs, PROPOSAL_MULTI);
+    await mutateGenerationPosition(harness, 0, 2);
+    await expectInspectBindingFailure(harness, "multi-stage foreign position");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-finalized-success: finalized succeeded run refuses a mismatched open generation", async () => {
+  const harness = await setupHarness(stageToDoneYaml(false), "insp-v13b-succeeded");
+  try {
+    await prefixStageSucceeded(harness);
+    expect((await readDurableState(harness)).status).toBe("success");
+    await mutateGenerationPosition(harness, 0, 2);
+    await expectInspectBindingFailure(harness, "finalized succeeded mismatch");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-finalized-failure: finalized failed run refuses a mismatched open generation", async () => {
+  const harness = await setupHarness(stageToDoneYaml(false), "insp-v13b-failed");
+  try {
+    await prefixStageFinalizedFailure(harness);
+    await mutateGenerationPosition(harness, 0, 2);
+    await expectInspectBindingFailure(harness, "finalized failed mismatch");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-transition-recovery: settled transition recovery refuses a mismatched open generation", async () => {
+  const harness = await setupHarness(stageToDoneYaml(false), "insp-v13b-transition");
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    const accepted = await prefixStageEntry(harness, runInputs);
+    await runAgentActivation(harness, runInputs, accepted, "dev_entry", 2, { commitTransition: false });
+    await mutateGenerationPosition(harness, 0, 2);
+    await expectInspectBindingFailure(harness, "transition recovery mismatch");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-terminal-recovery: terminal recovery refuses a mismatched open generation", async () => {
+  const harness = await setupHarness(stageToDoneYaml(false), "insp-v13b-terminal");
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    const accepted = await prefixStageEntry(harness, runInputs);
+    await runAgentActivation(harness, runInputs, accepted, "dev_entry", 2);
+    await harness.recording.dispatch({
+      kind: "terminal_reached",
+      terminalStateId: "done",
+      terminalResult: "success",
+    } as never);
+    await mutateGenerationPosition(harness, 0, 2);
+    await expectInspectBindingFailure(harness, "terminal recovery mismatch");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-run-finalization: failed-execution finalization refuses a mismatched open generation", async () => {
+  const harness = await setupHarness(stageToDoneYaml(false), "insp-v13b-finalize");
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await prefixStageEntry(harness, runInputs);
+    await prefixStageExecutionFailure(harness, 2);
+    await mutateGenerationPosition(harness, 0, 2);
+    await expectInspectBindingFailure(harness, "run-finalization mismatch");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-in-flight: genuinely in-flight stage execution refuses a mismatched open generation", async () => {
+  const harness = await setupHarness(stageToDoneYaml(false), "insp-v13b-inflight");
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    const accepted = await prefixStageEntry(harness, runInputs);
+    await runAgentActivation(harness, runInputs, accepted, "dev_entry", 2, {
+      phases: 4,
+      commitTransition: false,
+    });
+    await mutateGenerationPosition(harness, 0, 2);
+    await expectInspectBindingFailure(harness, "in-flight mismatch");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-ordinary: ordinary resumable boundary refuses a mismatched open generation", async () => {
+  const harness = await setupHarness(PIPELINE_STAGE_TO_PLANNING, "insp-v13b-ordinary");
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await prefixStageEntry(harness, runInputs);
+    await mutateGenerationPosition(harness, 0, 2);
+    await expectInspectBindingFailure(harness, "ordinary resumable mismatch");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-waiting: waiting boundary refuses a mismatched open generation", async () => {
+  const harness = await setupHarness(PIPELINE_STAGE_TO_PLANNING, "insp-v13b-waiting");
+  try {
+    await prefixWaiting(harness);
+    await mutateGenerationPosition(harness, 0, 2);
+    await expectInspectBindingFailure(harness, "waiting mismatch");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-plan-ready: settled planning acceptance boundary refuses a mismatched open generation", async () => {
+  const harness = await setupHarness(PIPELINE_STAGE_TO_PLANNING, "insp-v13b-plan-ready");
+  try {
+    await prefixPlanner2Settled(harness);
+    await mutateGenerationPosition(harness, 0, 2);
+    await expectInspectBindingFailure(harness, "plan-ready mismatch");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-positive: accepted replan crash boundaries inspect without comparing old generations to the latest plan", async () => {
+  const harness = await setupHarness(PIPELINE_STAGE_TO_PLANNING, "insp-v13b-positive-replan");
+  try {
+    await prefixPlanner2PlanAccepted(harness);
+    const acceptedState = await readDurableState(harness);
+    expect(acceptedState.plan_revisions.map((entry) => entry.revision)).toEqual([1, 2]);
+    expect(acceptedState.generations[0]).toMatchObject({
+      index: 1,
+      stage_id: "stage-1",
+      stage_position: 1,
+      plan_sha256: acceptedState.plan_revisions[0]?.sha256,
+    });
+    expect(acceptedState.generations[0]?.closed).toBeUndefined();
+
+    const accepted = await inspectRun(harness);
+    expect(expectReport(accepted.outcome).boundary).toEqual({
+      kind: "plan_ready",
+      planningExecutionIndex: 3,
+      continuation: "resume_plan",
+    });
+    expect(accepted.before).toBe(accepted.after);
+
+    await harness.recording.dispatch({
+      kind: "stage_generation_closed",
+      generationIndex: 1,
+      by: "replanned",
+    } as never);
+    const closed = await inspectRun(harness);
+    expect(expectReport(closed.outcome).boundary).toEqual({
+      kind: "plan_ready",
+      planningExecutionIndex: 3,
+      continuation: "resume_plan",
+    });
+    expect(closed.before).toBe(closed.after);
+
+    const current = await readDurableState(harness);
+    const latestPlan = current.plan_revisions[current.plan_revisions.length - 1];
+    if (latestPlan === undefined) throw new Error("expected the accepted replanned plan");
+    await harness.recording.dispatch({
+      kind: "stage_generation_opened",
+      stageId: "stage-1",
+      stagePosition: 1,
+      templateId: "development",
+      planSha256: latestPlan.sha256,
+      initialBudget: 2,
+      transitionCount: current.cursor.transition_count,
+    } as never);
+    const opened = await inspectRun(harness);
+    expect(expectReport(opened.outcome).boundary).toEqual({
+      kind: "plan_ready",
+      planningExecutionIndex: 3,
+      continuation: "resume_plan",
+    });
+    expect(opened.before).toBe(opened.after);
+
+    // A historical closed generation belongs to the previous plan and is
+    // never compared with the latest accepted plan.
+    await mutateGenerationPosition(harness, 0, 99);
+    const historical = await inspectRun(harness);
+    expect(expectReport(historical.outcome).boundary).toEqual({
+      kind: "plan_ready",
+      planningExecutionIndex: 3,
+      continuation: "resume_plan",
+    });
+    expect(historical.before).toBe(historical.after);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-positive: no open generation skips the accepted-plan store entirely", async () => {
+  const harness = await setupHarness(PIPELINE_STAGE_TO_PLANNING, "insp-v13b-no-open");
+  try {
+    await prefixPlanner2PlanAccepted(harness);
+    await harness.recording.dispatch({
+      kind: "stage_generation_closed",
+      generationIndex: 1,
+      by: "replanned",
+    } as never);
+    await rm(join(harness.dirs.runRoot, "run-plan", "plans", "2.json"));
+    const { before, after, outcome } = await inspectRun(harness);
+    expect(expectReport(outcome).boundary).toEqual({
+      kind: "plan_ready",
+      planningExecutionIndex: 3,
+      continuation: "resume_plan",
+    });
+    expect(before).toBe(after);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-artifacts: missing accepted-plan manifest preserves artifact_missing", async () => {
+  const harness = await setupHarness(stageToDoneYaml(false), "insp-v13b-art-missing-plan");
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await prefixStageEntry(harness, runInputs);
+    await rm(join(harness.dirs.runRoot, "run-plan", "plans", "1.json"));
+    await expectInspectBindingFailure(harness, "missing plan manifest", "artifact_missing");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-artifacts: damaged accepted-plan manifest preserves artifact_modified", async () => {
+  const harness = await setupHarness(stageToDoneYaml(false), "insp-v13b-art-bad-plan");
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await prefixStageEntry(harness, runInputs);
+    const planPath = join(harness.dirs.runRoot, "run-plan", "plans", "1.json");
+    const raw = await readFile(planPath, "utf8");
+    await writeFile(planPath, `${raw}\n`);
+    await expectInspectBindingFailure(harness, "damaged plan manifest", "artifact_modified");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-artifacts: missing task revision manifest preserves artifact_missing", async () => {
+  const harness = await setupHarness(stageToDoneYaml(false), "insp-v13b-art-missing-task");
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await prefixStageEntry(harness, runInputs);
+    await rm(join(harness.dirs.runRoot, "run-plan", "tasks", "task-a", "1.json"));
+    await expectInspectBindingFailure(harness, "missing task manifest", "artifact_missing");
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("V13B-artifacts: damaged task revision manifest preserves artifact_modified", async () => {
+  const harness = await setupHarness(stageToDoneYaml(false), "insp-v13b-art-bad-task");
+  try {
+    const runInputs = await prefixCreateRun(harness);
+    await prefixStageEntry(harness, runInputs);
+    const taskPath = join(harness.dirs.runRoot, "run-plan", "tasks", "task-a", "1.json");
+    const raw = await readFile(taskPath, "utf8");
+    await writeFile(taskPath, `${raw}\n`);
+    await expectInspectBindingFailure(harness, "damaged task manifest", "artifact_modified");
   } finally {
     await rm(harness.dirs.root, { recursive: true, force: true });
   }

@@ -25,6 +25,10 @@ import {
   type PipelineV2PublishedRunOutputRecord,
 } from "./pipeline_v2_runtime.ts";
 import { deepFreezeValue } from "./pipeline_v2_freeze_internal.ts";
+import {
+  validateOpenStageGenerationBinding,
+  type PipelineV2GenerationBindingFailureReason,
+} from "./pipeline_v2_generation_binding_validation_internal.ts";
 
 /**
  * The versioned, read-only external projection of one durable pipeline v2
@@ -505,7 +509,7 @@ class PipelineV2InspectTypedError extends Error {
  * impossible and fails closed as an internal error rather than a new
  * boundary kind.
  */
-async function classifyInspectBoundary(
+async function classifyInspectBoundaryBase(
   pipeline: ResolvedPipelineV2,
   state: PipelineV2RunState,
   runRoot: string,
@@ -694,4 +698,39 @@ async function classifyInspectBoundary(
   //    the forms the loader admits); an unexpected residual is an honest
   //    internal error, never a new boundary kind.
   return "internal_error";
+}
+
+/** Maps the shared generation-binding failure onto the inspect vocabulary. */
+function mapGenerationBindingFailure(
+  reason: PipelineV2GenerationBindingFailureReason,
+): PipelineV2InspectPostRootReason {
+  switch (reason) {
+    case "invalid_state":
+      return "run_state_invalid";
+    case "artifact_missing":
+    case "artifact_modified":
+    case "pipeline_mismatch":
+    case "internal_error":
+      return reason;
+  }
+}
+
+/**
+ * Total inspect boundary classification: the established branch checks and
+ * restores run first (their artifact, layout and schema priorities stay
+ * unchanged), then the shared read-only open-generation binding validation
+ * runs before any positive boundary can be reported. Runs without an open
+ * stage generation never read the run-plan store.
+ */
+async function classifyInspectBoundary(
+  pipeline: ResolvedPipelineV2,
+  state: PipelineV2RunState,
+  runRoot: string,
+): Promise<PipelineV2InspectBoundary | PipelineV2InspectPostRootReason> {
+  const boundary = await classifyInspectBoundaryBase(pipeline, state, runRoot);
+  if (typeof boundary === "string") {
+    return boundary;
+  }
+  const bindingFailure = await validateOpenStageGenerationBinding({ pipeline, state, runRoot });
+  return bindingFailure === null ? boundary : mapGenerationBindingFailure(bindingFailure);
 }
