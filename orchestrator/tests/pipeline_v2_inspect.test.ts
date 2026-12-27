@@ -3393,3 +3393,87 @@ test("R2 terminal integrity: finalized terminal inspect keeps compiled success a
     }
   }
 });
+
+
+// --- R2.1 finalized inspect transition integrity ----------------------------
+
+async function mutateFinalizedState(
+  harness: Harness,
+  mutate: (state: Record<string, unknown>) => void,
+): Promise<void> {
+  const statePath = join(harness.dirs.runRoot, "state.json");
+  const raw = JSON.parse(await readFile(statePath, "utf8")) as Record<string, unknown>;
+  mutate(raw);
+  await writeFile(statePath, JSON.stringify(raw));
+  // The static loader accepts the structurally coherent history; the compiled
+  // graph target/index is owned by restore/inspect verification.
+  await parsePipelineV2RunState(await readFile(statePath, "utf8"));
+}
+
+test("R2.1 finalized inspect: beta outcome recorded as done/success is pipeline_mismatch", async () => {
+  const harness = await buildTerminalBoundaryFixture("r21-beta-done", "success", "finalized");
+  try {
+    await mutateFinalizedState(harness, (raw) => {
+      const executions = raw["executions"] as Array<Record<string, unknown>>;
+      const decisionExecution = executions[1]!;
+      decisionExecution["result"] = {
+        status: "selected",
+        outcome: "beta",
+        decision: "beta",
+        rule_id: "rule-b",
+        active_constraint_ids: [],
+      };
+      const transitions = raw["transitions"] as Array<Record<string, unknown>>;
+      const decisionTransition = transitions[1]!;
+      decisionTransition["outcome"] = "beta";
+      decisionTransition["index"] = 1;
+    });
+    const { before, after, outcome } = await inspectRun(harness);
+    expectFailure(outcome, "pipeline_mismatch", { runRoot: harness.dirs.runRoot });
+    expect(before).toBe(after);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R2.1 finalized inspect: alpha outcome recorded as failed_end/failed is pipeline_mismatch", async () => {
+  const harness = await buildTerminalBoundaryFixture("r21-alpha-failed", "failed", "finalized");
+  try {
+    await mutateFinalizedState(harness, (raw) => {
+      const executions = raw["executions"] as Array<Record<string, unknown>>;
+      const decisionExecution = executions[1]!;
+      decisionExecution["result"] = {
+        status: "selected",
+        outcome: "alpha",
+        decision: "alpha",
+        rule_id: "rule-a",
+        active_constraint_ids: [],
+      };
+      const transitions = raw["transitions"] as Array<Record<string, unknown>>;
+      const decisionTransition = transitions[1]!;
+      decisionTransition["outcome"] = "alpha";
+      decisionTransition["index"] = 0;
+    });
+    const { before, after, outcome } = await inspectRun(harness);
+    expectFailure(outcome, "pipeline_mismatch", { runRoot: harness.dirs.runRoot });
+    expect(before).toBe(after);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R2.1 finalized inspect: incorrect ordinary transition index is pipeline_mismatch", async () => {
+  const harness = await buildTerminalBoundaryFixture("r21-ordinary-index", "success", "finalized");
+  try {
+    await mutateFinalizedState(harness, (raw) => {
+      const transitions = raw["transitions"] as Array<Record<string, unknown>>;
+      const ordinaryTransition = transitions[0]!;
+      ordinaryTransition["index"] = 1;
+    });
+    const { before, after, outcome } = await inspectRun(harness);
+    expectFailure(outcome, "pipeline_mismatch", { runRoot: harness.dirs.runRoot });
+    expect(before).toBe(after);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
