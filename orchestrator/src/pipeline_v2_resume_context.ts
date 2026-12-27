@@ -17,6 +17,7 @@ import {
   compiledStageTemplateFor,
 } from "./pipeline_v2_orchestration.ts";
 import { pipelineV2RunPipelineIdentity } from "./pipeline_v2_digest.ts";
+import { compiledTerminalResultMismatch } from "./pipeline_v2_terminal_identity_internal.ts";
 import { classifyPipelineV2ResumeRecovery } from "./pipeline_v2_recovery.ts";
 import {
   comparePipelineV2RunIdentity,
@@ -872,6 +873,10 @@ async function restoreContextCore(
   //    compiled-incompatible journal never touches the run root.
   verifyCompiledTransitionHistory(pipeline, validated);
   verifyCompiledExecutionRoles(pipeline, validated);
+  const terminalMismatch = compiledTerminalResultMismatch(pipeline, validated);
+  if (terminalMismatch !== null) {
+    throw restoreError("pipeline_mismatch", terminalMismatch);
+  }
   // 6. The run-root layout, strictly read-only.
   if (typeof runRoot !== "string" || !isAbsolute(runRoot)) {
     throw restoreError("run_layout_invalid", "the run root must be an absolute path");

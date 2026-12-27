@@ -3165,3 +3165,231 @@ test("V13B-R3-D5-binding-stage: corrupt open generation stage id before plan 3 a
     await rm(harness.dirs.root, { recursive: true, force: true });
   }
 });
+
+
+// --- R2 terminal recovery result integrity ----------------------------------
+
+type TerminalBoundaryStage =
+  | "before_publication"
+  | "orphan_publication"
+  | "after_publication"
+  | "finalized";
+
+async function buildTerminalBoundaryFixture(
+  prefix: string,
+  terminalResult: "success" | "failed",
+  stage: TerminalBoundaryStage,
+): Promise<Harness> {
+  const harness = await setupHarness(
+    controlPipelineYaml(true),
+    prefix,
+    { facts: terminalResult === "success" ? FACTS_ALPHA : FACTS_BETA },
+  );
+  const runInputs = await prefixCreateRun(harness);
+  const accepted = await runAgentActivation(harness, runInputs, [], "coder", 1, {
+    outputs: { report: JSON.stringify({ ok: true }) },
+  });
+  await runDecisionActivation(harness, runInputs, accepted, "check", 2);
+  const terminalStateId = terminalResult === "success" ? "done" : "failed_end";
+  await harness.recording.dispatch({
+    kind: "terminal_reached",
+    terminalStateId,
+    terminalResult,
+  } as never);
+  if (stage === "orphan_publication" || stage === "after_publication" || stage === "finalized") {
+    const published = await collectRunOutputs(harness.pipeline, runInputs, accepted);
+    if (stage !== "orphan_publication") {
+      await harness.recording.dispatch({
+        kind: "run_outputs_published",
+        outputs: published.outputs.map((entry) =>
+          entry.present
+            ? { id: entry.id, type: entry.type, required: entry.required, present: true, digest: entry.digest }
+            : { id: entry.id, type: entry.type, required: entry.required, present: false },
+        ),
+      } as never);
+    }
+  }
+  if (stage === "finalized") {
+    await harness.recording.dispatch(
+      terminalResult === "success"
+        ? ({ kind: "run_succeeded" } as never)
+        : ({ kind: "run_failed", reason: "terminal_failed" } as never),
+    );
+  }
+  return harness;
+}
+
+async function corruptTerminalResult(
+  harness: Harness,
+  result: "success" | "failed",
+): Promise<void> {
+  const statePath = join(harness.dirs.runRoot, "state.json");
+  const raw = JSON.parse(await readFile(statePath, "utf8")) as {
+    terminal?: { state_id?: string; result?: string };
+  };
+  if (raw.terminal === undefined) throw new Error("fixture has no terminal record");
+  raw.terminal.result = result;
+  await writeFile(statePath, JSON.stringify(raw));
+  // The durable loader accepts the structurally coherent corrupted record.
+  await parsePipelineV2RunState(await readFile(statePath, "utf8"));
+}
+
+async function expectCorruptedTerminalRefused(
+  harness: Harness,
+  label: string,
+): Promise<void> {
+  const runRoot = harness.dirs.runRoot;
+  const before = await fingerprint(runRoot);
+  const inspectOutcome = await inspectPipelineV2Run({ runId: RUN_ID, stateRoot: harness.dirs.stateRoot });
+  expectFailure(inspectOutcome, "pipeline_mismatch", { runRoot });
+  const state = await readDurableState(harness);
+  let restoreCause: unknown = null;
+  try {
+    await restorePipelineV2RuntimeContext(harness.pipeline, state, runRoot);
+  } catch (cause) {
+    restoreCause = cause;
+  }
+  expect(restoreCause, `${label}: restore refusal`).not.toBeNull();
+  expect((restoreCause as { reason?: unknown }).reason, `${label}: restore reason`).toBe("pipeline_mismatch");
+  const reopened = await reopenHarness(harness);
+  const fake = fakeRuntime({}, 500);
+  const result = await resumePipelineV2Run({
+    pipeline: harness.pipeline,
+    runId: RUN_ID,
+    runRoot,
+    sink: reopened as never,
+    runtime: fake.runtime,
+  }, NEUTRAL_CONTROL);
+  const refused = result as { ok?: unknown; refused?: unknown; reason?: unknown };
+  expect(refused.ok, `${label}: resume ok`).toBe(false);
+  expect(refused.refused, `${label}: resume refused`).toBe(true);
+  expect(refused.reason, `${label}: resume reason`).toBe("pipeline_mismatch");
+  expect(reopened.commands, `${label}: commits`).toHaveLength(0);
+  expect(fake.createCalls, `${label}: sessions`).toHaveLength(0);
+  expect(fake.runCalls, `${label}: workers`).toHaveLength(0);
+  expect(await fingerprint(runRoot), `${label}: tree unchanged`).toBe(before);
+}
+
+for (const corruption of [
+  { original: "success" as const, forged: "failed" as const, label: "success->failed" },
+  { original: "failed" as const, forged: "success" as const, label: "failed->success" },
+]) {
+  for (const stage of ["before_publication", "orphan_publication", "after_publication"] as const) {
+    test(`R2 terminal integrity: ${corruption.label} at ${stage} refuses inspect, restore and resume`, async () => {
+      const harness = await buildTerminalBoundaryFixture(
+        `r2-${corruption.original}-${stage}`,
+        corruption.original,
+        stage,
+      );
+      try {
+        await corruptTerminalResult(harness, corruption.forged);
+        await expectCorruptedTerminalRefused(harness, `${corruption.label} @ ${stage}`);
+      } finally {
+        await rm(harness.dirs.root, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+test("R2 terminal integrity: unmodified successful terminal recovers before publication exactly once", async () => {
+  const harness = await buildTerminalBoundaryFixture("r2-control-success", "success", "before_publication");
+  try {
+    const intact = await inspectRun(harness);
+    const report = expectReport(intact.outcome);
+    expect(report.boundary).toEqual({ kind: "resumable", stateId: "done", transitionCount: 2 });
+    expect(intact.before).toBe(intact.after);
+    const reopened = await reopenHarness(harness);
+    const fake = fakeRuntime({}, 600);
+    const result = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: RUN_ID,
+      runRoot: harness.dirs.runRoot,
+      sink: reopened as never,
+      runtime: fake.runtime,
+    }, NEUTRAL_CONTROL);
+    expectResumeSuccess(result);
+    const state = await readDurableState(harness);
+    expect(state.status).toBe("success");
+    expect(state.run_outputs).toHaveLength(1);
+    const retry = await reopenHarness(harness);
+    const second = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: RUN_ID,
+      runRoot: harness.dirs.runRoot,
+      sink: retry as never,
+      runtime: fakeRuntime({}, 601).runtime,
+    }, NEUTRAL_CONTROL);
+    expect((second as { ok?: unknown }).ok).toBe(false);
+    expect(retry.commands).toHaveLength(0);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R2 terminal integrity: unmodified failed terminal adopts orphan publication exactly once", async () => {
+  const harness = await buildTerminalBoundaryFixture("r2-control-failed-orphan", "failed", "orphan_publication");
+  try {
+    const outputsPath = join(harness.dirs.runRoot, "outputs", "report");
+    const beforeStat = await stat(outputsPath);
+    const beforeBytes = await readFile(outputsPath);
+    const intact = await inspectRun(harness);
+    const report = expectReport(intact.outcome);
+    expect(report.boundary).toEqual({ kind: "resumable", stateId: "failed_end", transitionCount: 2 });
+    expect(report.outputs).toEqual([]);
+    expect(intact.before).toBe(intact.after);
+    const reopened = await reopenHarness(harness);
+    const fake = fakeRuntime({}, 700);
+    const result = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: RUN_ID,
+      runRoot: harness.dirs.runRoot,
+      sink: reopened as never,
+      runtime: fake.runtime,
+    }, NEUTRAL_CONTROL);
+    const resumed = result as { ok?: unknown; reason?: unknown; state?: PipelineV2RunState };
+    expect(resumed.ok).toBe(false);
+    expect(resumed.reason).toBe("terminal_failed");
+    expect(resumed.state?.terminal).toEqual({ state_id: "failed_end", result: "failed" });
+    expect(resumed.state?.run_outputs).toHaveLength(1);
+    const afterStat = await stat(outputsPath);
+    expect(afterStat.ino).toBe(beforeStat.ino);
+    expect(afterStat.mode).toBe(beforeStat.mode);
+    expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
+    expect(await readFile(outputsPath)).toEqual(beforeBytes);
+    const retry = await reopenHarness(harness);
+    const second = await resumePipelineV2Run({
+      pipeline: harness.pipeline,
+      runId: RUN_ID,
+      runRoot: harness.dirs.runRoot,
+      sink: retry as never,
+      runtime: fakeRuntime({}, 701).runtime,
+    }, NEUTRAL_CONTROL);
+    expect((second as { ok?: unknown }).ok).toBe(false);
+    expect(retry.commands).toHaveLength(0);
+  } finally {
+    await rm(harness.dirs.root, { recursive: true, force: true });
+  }
+});
+
+test("R2 terminal integrity: finalized terminal inspect keeps compiled success and failed identity", async () => {
+  for (const terminalResult of ["success", "failed"] as const) {
+    const harness = await buildTerminalBoundaryFixture(
+      `r2-finalized-${terminalResult}`,
+      terminalResult,
+      "finalized",
+    );
+    try {
+      const inspected = await inspectRun(harness);
+      const report = expectReport(inspected.outcome);
+      expect(report.status).toBe(terminalResult === "success" ? "succeeded" : "failed");
+      expect(report.boundary).toEqual(
+        terminalResult === "success"
+          ? { kind: "succeeded", terminalStateId: "done" }
+          : { kind: "failed", reason: "terminal_failed" },
+      );
+      expect(inspected.before).toBe(inspected.after);
+    } finally {
+      await rm(harness.dirs.root, { recursive: true, force: true });
+    }
+  }
+});

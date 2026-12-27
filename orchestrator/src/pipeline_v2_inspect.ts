@@ -11,6 +11,7 @@ import {
   restorePipelineV2RuntimeContext,
   PipelineV2RuntimeContextRestoreError,
 } from "./pipeline_v2_resume_context.ts";
+import { compiledTerminalResultMismatch } from "./pipeline_v2_terminal_identity_internal.ts";
 import { pipelineV2PlanReadyPolicyFor } from "./pipeline_v2_plan_ready_auto_controller.ts";
 import {
   expectSafeId,
@@ -532,6 +533,9 @@ async function classifyInspectBoundaryBase(
     if (outputsReason !== null) {
       return outputsReason;
     }
+    if (compiledTerminalResultMismatch(pipeline, state) !== null) {
+      return "pipeline_mismatch";
+    }
     return deepFreezeValue({ kind: "succeeded" as const, terminalStateId: state.terminal.state_id });
   }
   if (state.status === "failed" || state.status === "cleanup_failed") {
@@ -547,6 +551,9 @@ async function classifyInspectBoundaryBase(
       if (outputsReason !== null) {
         return outputsReason;
       }
+    }
+    if (compiledTerminalResultMismatch(pipeline, state) !== null) {
+      return "pipeline_mismatch";
     }
     return deepFreezeValue({ kind: "failed" as const, reason: state.failure.reason });
   }
