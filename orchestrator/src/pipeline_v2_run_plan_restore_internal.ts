@@ -54,6 +54,7 @@ import {
   type PipelineV2RunIdentityField,
 } from "./pipeline_v2_identity_compare.ts";
 import { deepFreezeValue } from "./pipeline_v2_freeze_internal.ts";
+import { isPositiveSafeInteger } from "./pipeline_v2_scalar.ts";
 import type { PreparedPipelineV2RunPlanRevision, PreparedPipelineV2RunTaskRevision } from "./pipeline_v2_run_plan_manifests.ts";
 
 export type PipelineV2RunPlanRestoreFailureReason =
@@ -107,6 +108,14 @@ export interface RestoredPipelineV2AcceptedRunPlan {
   readonly compiled_plan: CompiledPipelineV2RunPlan;
   readonly state: PipelineV2RunState;
 }
+
+export type PipelineV2RunPlanRestoreSelection =
+  | "last"
+  | "previous"
+  | {
+      readonly kind: "historical_generation";
+      readonly generationIndex: number;
+    };
 
 /**
  * The read-only store capabilities of the restoration: exactly the two
@@ -272,7 +281,7 @@ function requireTaskRecord(
 export async function restorePipelineV2AcceptedRunPlanInternal(
   options: unknown,
   ops: PipelineV2RunPlanRestoreOps,
-  planSelection: "last" | "previous" = "last",
+  planSelection: PipelineV2RunPlanRestoreSelection = "last",
 ): Promise<RestoredPipelineV2AcceptedRunPlan> {
   // Capture boundary: the options shape, every options field, the ops
   // record shape and both ops methods are read exactly once, all before
@@ -298,6 +307,42 @@ export async function restorePipelineV2AcceptedRunPlanInternal(
   }
   const loadPlanRevision = ops["loadPlanRevision"];
   const loadTaskRevision = ops["loadTaskRevision"];
+  let historicalGenerationIndex: number | null = null;
+  if (planSelection !== "last" && planSelection !== "previous") {
+    if (!isRecord(planSelection)) {
+      throw new PipelineV2RunPlanRestoreError(
+        "invalid_options",
+        "the restoration selector must be last, previous or a historical generation selector",
+        null,
+      );
+    }
+    const selectorKeys = Object.keys(planSelection);
+    if (
+      selectorKeys.length !== 2 ||
+      !selectorKeys.every((key) => key === "kind" || key === "generationIndex") ||
+      !Object.prototype.hasOwnProperty.call(planSelection, "kind") ||
+      !Object.prototype.hasOwnProperty.call(planSelection, "generationIndex")
+    ) {
+      throw new PipelineV2RunPlanRestoreError(
+        "invalid_options",
+        "the historical generation selector must carry exactly kind and generationIndex",
+        null,
+      );
+    }
+    const selectorKind = planSelection["kind"];
+    const selectorGenerationIndex = planSelection["generationIndex"];
+    if (
+      selectorKind !== "historical_generation" ||
+      !isPositiveSafeInteger(selectorGenerationIndex)
+    ) {
+      throw new PipelineV2RunPlanRestoreError(
+        "invalid_options",
+        "the historical generation selector must name a positive safe generation index",
+        null,
+      );
+    }
+    historicalGenerationIndex = selectorGenerationIndex;
+  }
   if (typeof loadPlanRevision !== "function" || typeof loadTaskRevision !== "function") {
     throw new PipelineV2RunPlanRestoreError(
       "invalid_options",
@@ -357,25 +402,52 @@ export async function restorePipelineV2AcceptedRunPlanInternal(
   // The accepted plan ledger selects the authoritative record: normally
   // the last durable plan revision; the narrow previous-plan selection is
   // used only to validate the pending-replan generation bound to its
-  // immediate predecessor. The filesystem never selects the revision.
-  if (validated.plan_revisions.length === 0) {
-    throw new PipelineV2RunPlanRestoreError(
-      "invalid_state",
-      "the durable run state records no accepted plan revision",
-      validated,
+  // immediate predecessor. Historical generation selection resolves the
+  // exact durable generation and its unique plan ledger digest record. The
+  // filesystem never selects the revision.
+  let currentPlanRecord: PipelineV2PlanRevisionState;
+  if (historicalGenerationIndex !== null) {
+    const generation = validated.generations.find(
+      (entry) => entry.index === historicalGenerationIndex,
     );
-  }
-  const planPosition = planSelection === "previous"
-    ? validated.plan_revisions.length - 2
-    : validated.plan_revisions.length - 1;
-  if (planPosition < 0) {
-    throw new PipelineV2RunPlanRestoreError(
-      "invalid_state",
-      "the durable run state records no preceding accepted plan revision",
-      validated,
+    if (generation === undefined) {
+      throw new PipelineV2RunPlanRestoreError(
+        "invalid_state",
+        "the durable run state does not carry the requested historical generation",
+        validated,
+      );
+    }
+    const matchingPlanRecords = validated.plan_revisions.filter(
+      (record) => record.sha256 === generation.plan_sha256,
     );
+    if (matchingPlanRecords.length !== 1) {
+      throw new PipelineV2RunPlanRestoreError(
+        "invalid_state",
+        "the durable plan ledger does not carry exactly one record for the requested historical generation",
+        validated,
+      );
+    }
+    currentPlanRecord = matchingPlanRecords[0]!;
+  } else {
+    if (validated.plan_revisions.length === 0) {
+      throw new PipelineV2RunPlanRestoreError(
+        "invalid_state",
+        "the durable run state records no accepted plan revision",
+        validated,
+      );
+    }
+    const planPosition = planSelection === "previous"
+      ? validated.plan_revisions.length - 2
+      : validated.plan_revisions.length - 1;
+    if (planPosition < 0) {
+      throw new PipelineV2RunPlanRestoreError(
+        "invalid_state",
+        "the durable run state records no preceding accepted plan revision",
+        validated,
+      );
+    }
+    currentPlanRecord = validated.plan_revisions[planPosition]!;
   }
-  const currentPlanRecord = validated.plan_revisions[planPosition]!;
 
   // Fixed sequential read order; no parallel batch loads.
   // 1. the current plan manifest at the exact durable revision.
