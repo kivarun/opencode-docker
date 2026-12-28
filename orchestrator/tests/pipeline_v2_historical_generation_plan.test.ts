@@ -2475,6 +2475,16 @@ test("[BEHAVIORAL RED] original rev72 historical selector index 99 fails invalid
     state: "attached",
     calls: [],
   });
+  expect(outcome.ok).toBe(false);
+  if (!outcome.ok) {
+    expect(outcome.error).toBeInstanceOf(PipelineV2RunPlanRestoreError);
+    const error = outcome.error as PipelineV2RunPlanRestoreError;
+    expect(error.reason).toBe("invalid_state");
+    expect(error.state).not.toBeNull();
+    expect(Object.isFrozen(error.state)).toBe(true);
+    expect(error.state).toEqual(original.state);
+  }
+  expect(ops.calls).toEqual([]);
 });
 
 test("[BEHAVIORAL RED] historical selector generationIndex 0 with forged pipeline rejects invalid_options before provenance or state reads", async () => {
@@ -3438,6 +3448,10 @@ test("[IMPORT-ONLY RED] resolver cache shares same-plan loads, isolates plans/fa
   expect(cachedUnrelated.compiled_plan.plan_revision).toBe(3);
   const plan3LoadsBeforeFailure = retryCalls.filter((entry) => entry === "plan:3").length;
   expect(plan3LoadsBeforeFailure).toBe(1);
+  // Boundary after warming plan3: the warm load already read task-a:1 as
+  // task-a:2's immediate predecessor.
+  const afterWarmBoundary = retryCalls.length;
+  expect(retryCalls.slice(0, afterWarmBoundary).filter((entry) => entry === "task:task-a:1")).toHaveLength(1);
   const failedWaiterA = retry.resolveGeneration(1);
   const failedWaiterB = retry.resolveGeneration(1);
   await failureBarrier.entered;
@@ -3449,15 +3463,22 @@ test("[IMPORT-ONLY RED] resolver cache shares same-plan loads, isolates plans/fa
     expect(failedA.error).toBe(injectedFailure);
     expect(failedB.error).toBe(injectedFailure);
   }
-  expect(retryCalls.filter((entry) => entry === "plan:1")).toHaveLength(1);
+  expect(retryCalls.slice(afterWarmBoundary)).toEqual(["plan:1"]);
   (retryState.plan_revisions[0] as { sha256: string }).sha256 = "7".repeat(64);
+  const beforeRetryBoundary = retryCalls.length;
   const retried = await retry.resolveGeneration(1);
   expect(retried.compiled_plan.plan_revision).toBe(1);
-  expect(retryCalls.filter((entry) => entry === "plan:1")).toHaveLength(2);
+  expect(retryCalls.slice(beforeRetryBoundary)).toEqual([
+    "plan:1",
+    "task:task-a:1",
+    "task:task-b:1",
+  ]);
   expect(retried.state).not.toBe(retryState);
+  expect(retried.state).toBe(cachedUnrelated.state);
   expect(retried.plan_record.sha256).toBe(main.plan1.sha256);
-  expect(retryCalls.filter((entry) => entry === "task:task-a:1")).toHaveLength(1);
+  const beforeCachedAgainBoundary = retryCalls.length;
   const cachedUnrelatedAgain = await retry.resolveGeneration(3);
+  expect(retryCalls.slice(beforeCachedAgainBoundary)).toEqual([]);
   expect(cachedUnrelatedAgain.compiled_plan).toBe(cachedUnrelated.compiled_plan);
   expect(cachedUnrelatedAgain.state).toBe(cachedUnrelated.state);
   expect(retryCalls.filter((entry) => entry === "plan:3")).toHaveLength(1);
