@@ -187,6 +187,24 @@ rewrite the recorded history of completed task activations. If a proposed plan
 cannot be reconciled safely with the current stage, the pipeline waits for an
 architectural or user decision instead of guessing.
 
+Task granularity may adapt to the selected execution and model profiles and
+the evidence from previous iterations. An architect may propose a finer task
+graph when otherwise valid work is too large or complex for the current executor. This is a form of
+replanning, not a new decision outcome or a transport retry. It does not by
+itself require a change to the user task or the underlying architecture.
+
+A decomposition-only replan preserves the stage's goal and acceptance criteria.
+Each resulting task has a bounded scope, explicit dependencies and its own
+acceptance criteria; acceptance of the individual tasks does not replace
+acceptance of the stage as a whole. Only an accepted plan revision changes the
+remaining work, and the previous execution history remains immutable.
+
+The decision to re-decompose belongs to the existing declarative decision
+policy, based on accepted architectural assessments and review evidence.
+Iteration exhaustion alone does not establish that finer decomposition is
+needed. Replanning remains subject to explicit finite bounds and must not
+bypass iteration or transition limits or user-authority boundaries.
+
 ## Pipeline data
 
 Inputs and outputs have logical identifiers and declared contracts. A pipeline
